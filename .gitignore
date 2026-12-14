@@ -1,0 +1,24 @@
+# 密钥与凭据（绝不入库）
+*.key
+*.pem
+*.env
+tg_push.env
+keys/
+
+# 运行数据
+*.db
+*.log
+*.err
+spread_pnl_snapshot.json
+tg_push_state.json
+HALT*
+
+# Python
+__pycache__/
+.venv/
+*.pyc
+
+# 备份与同步记录
+backup-*/
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*

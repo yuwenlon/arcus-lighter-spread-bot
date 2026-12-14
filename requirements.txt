@@ -1,0 +1,5 @@
+requests>=2.31
+# Live-only dependencies (dry-run does not need them; the live clients import
+# them lazily and fail with a clear message when they are missing):
+# typed-lighter==0.3.2  (Lighter RH client + secp256k1 signer)
+# cryptography>=42      (Arcus Ed25519 signer)

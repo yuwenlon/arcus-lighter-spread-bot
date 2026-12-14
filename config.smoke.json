@@ -1,0 +1,73 @@
+{
+    "arcus": {
+        "account_index": 0,
+        "address": "0x2a323c1233c5d008c70eabcc9316c8539d1aca17",
+        "key_env": "ARCUS_SPREAD_KEY",
+        "key_path": "/root/spread-bot/arcus.key",
+        "proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env"
+    },
+    "assets": [
+        "NVDA",
+        "SNDK",
+        "AMD",
+        "SPY",
+        "AAPL",
+        "CRCL",
+        "QQQ"
+    ],
+    "capital_usdt": 90.0,
+    "dry_run": false,
+    "execution": {
+        "maker_reprice_sec": 60,
+        "maker_window_sec": 300,
+        "max_maker_reprices": 3,
+        "notional_usd": 500.0,
+        "taker_slippage_bps": 2.0
+    },
+    "fees_bps": {
+        "arcus_maker": 0.0,
+        "arcus_taker": 2.25,
+        "lighter_maker": 0.0,
+        "lighter_taker": 0.0
+    },
+    "journal_db": "smoke_trades.db",
+    "leverage": 1,
+    "lighter": {
+        "account_index": 55742,
+        "api_key_index": 6,
+        "key_env": "LIGHTER_RH_SPREAD_KEY",
+        "key_path": "/root/spread-bot/lighter.key"
+    },
+    "max_open_pairs": 1,
+    "max_pairs_per_symbol": 1,
+    "per_leg_notional_usd": 10.75,
+    "risk": {
+        "consecutive_losses_pause": 3,
+        "cooldown_after_close_sec": 120,
+        "market_open_guard_min": 5,
+        "max_loss_per_pair_usd": 2.0,
+        "max_loss_usd": 10.0,
+        "max_open_pairs": 1,
+        "max_pairs_per_symbol": 1,
+        "min_order_notional_usd": 5.0,
+        "pause_after_loss_sec": 3600
+    },
+    "sampling": {
+        "arcus_proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env",
+        "interval_sec": 3.0,
+        "lighter_ws": true,
+        "no_proxy": false,
+        "notional_usd": 500.0
+    },
+    "strategy": {
+        "adverse_selection_bps": 1.0,
+        "max_hold_hours": 24.0,
+        "min_window_minutes": 30.0,
+        "one_min_min_samples": 5,
+        "one_min_seconds": 60,
+        "target_profit_bps": 2.0,
+        "window_hours": 4.0
+    },
+    "live_rehearsed": true,
+    "live_rehearsed_note": "user 2026-12-12 02:01 decided: skip testnet, mainnet smoke test instead (one NVDA pair only)"
+}
