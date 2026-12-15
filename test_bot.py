@@ -16,6 +16,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -333,6 +334,108 @@ class TestPairManager(unittest.TestCase):
         self.assertAlmostEqual(order.price, 100.00, places=4)
         self.assertEqual(order.tif, "ALO")
 
+    # --- 2026-12-15: tick-aware maker clamp (POST_ONLY_WOULD_CROSS) ---
+
+    def _tick_pm(self, ex=None):
+        return PairManager(ex or DryRunExecutor(), exec_cfg(
+            maker_aggress_bps=0.75,
+            arcus_tick_sizes={"AMD": "0.01", "NVDA": "0.01"}))
+
+    def test_maker_price_tick_clamp_narrow_spread_amd(self):
+        # AMD-13 repro book: bid 414.32 / ask 414.36 (0.97 bp, 4 ticks).
+        # Old path: sell candidate 414.351 tick-ceiled to the 414.36 ask
+        # and buy candidate 414.329 floored to the 414.32 bid -- joining
+        # the touch with zero buffer. Clamped: sell = bid + 1 tick,
+        # buy = ask - 1 tick, strictly inside the spread.
+        pm = self._tick_pm()
+        view = BookMarketView({"AMD": (
+            book("lighter_rh", "AMD", 414.32, 414.36, 1000.0),
+            book("arcus", "AMD", 414.32, 414.36, 1000.0))})
+        self.assertAlmostEqual(pm._maker_price(view, "AMD", SELL),
+                               414.33, places=6)
+        self.assertAlmostEqual(pm._maker_price(view, "AMD", BUY),
+                               414.35, places=6)
+
+    def test_maker_price_tick_clamp_wide_spread_unchanged(self):
+        # Wide spread (20 bps, tick 0.01): the sent price is the same
+        # tick the old passive quantization produced (buy 100.00,
+        # sell 100.20) -- clamp does not change wide-book behavior.
+        pm = self._tick_pm()
+        view = BookMarketView({"NVDA": (
+            book("lighter_rh", "NVDA", 100.00, 100.20, 1000.0),
+            book("arcus", "NVDA", 100.00, 100.20, 1000.0))})
+        self.assertAlmostEqual(pm._maker_price(view, "NVDA", BUY),
+                               100.00, places=6)
+        self.assertAlmostEqual(pm._maker_price(view, "NVDA", SELL),
+                               100.20, places=6)
+
+    def test_maker_price_one_tick_spread_joins_touch(self):
+        # Extreme narrow: 1-tick spread has no interior tick. Join the
+        # passive touch (buy at bid, sell at ask); the cross-retry
+        # below covers a one-tick move during placement.
+        pm = self._tick_pm()
+        view = BookMarketView({"AMD": (
+            book("lighter_rh", "AMD", 415.84, 415.85, 1000.0),
+            book("arcus", "AMD", 415.84, 415.85, 1000.0))})
+        self.assertAlmostEqual(pm._maker_price(view, "AMD", BUY),
+                               415.84, places=6)
+        self.assertAlmostEqual(pm._maker_price(view, "AMD", SELL),
+                               415.85, places=6)
+
+    def test_maker_cross_rejection_retries_one_tick_passive(self):
+        # Venue rejects the first two placements POST_ONLY_WOULD_CROSS
+        # (market moved into our price); entry retries stepping one
+        # tick more passive each time and rests on the third.
+        class CrossRejectExecutor(DryRunExecutor):
+            def __init__(self, rejects):
+                super().__init__()
+                self.rejects = rejects
+                self.maker_prices = []
+
+            def place_maker(self, venue, asset, side, qty, price, now):
+                self.maker_prices.append(price)
+                order = super().place_maker(venue, asset, side, qty,
+                                            price, now)
+                if self.rejects > 0:
+                    self.rejects -= 1
+                    order.status = "REJECTED"
+                    order.error = "POST_ONLY_WOULD_CROSS"
+                return order
+
+        ex = CrossRejectExecutor(rejects=2)
+        pm = self._tick_pm(ex)
+        view = BookMarketView({"AMD": (
+            book("lighter_rh", "AMD", 415.84, 415.85, 1000.0),
+            book("arcus", "AMD", 415.84, 415.85, 1000.0))})
+        pair = pm.open_pair("AMD", "LONG", "maker", view, T0, 6.0)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        self.assertEqual([round(p, 2) for p in ex.maker_prices],
+                         [415.85, 415.86, 415.87])
+        self.assertAlmostEqual(
+            ex.orders[pair.maker_order_id].price, 415.87, places=6)
+        self.assertTrue(any("retry 2/2" in e for e in pair.events))
+
+    def test_maker_cross_retry_exhausted_aborts(self):
+        # Persistent cross: after 2 retries the rejection stands and
+        # the pair aborts on the next tick, no hedge (fail-closed).
+        class AlwaysCrossExecutor(DryRunExecutor):
+            def place_maker(self, venue, asset, side, qty, price, now):
+                order = super().place_maker(venue, asset, side, qty,
+                                            price, now)
+                order.status = "REJECTED"
+                order.error = "POST_ONLY_WOULD_CROSS"
+                return order
+
+        ex = AlwaysCrossExecutor()
+        pm = self._tick_pm(ex)
+        view = BookMarketView({"AMD": (
+            book("lighter_rh", "AMD", 415.84, 415.85, 1000.0),
+            book("arcus", "AMD", 415.84, 415.85, 1000.0))})
+        pair = pm.open_pair("AMD", "LONG", "maker", view, T0, 6.0)
+        pm.on_tick(view, T0 + 1, lambda p: False)
+        self.assertEqual(pair.status, "ABORTED")
+        self.assertEqual(len(ex.orders), 3)  # initial + 2 retries
+
     def test_hedge_aborts_when_maker_position_is_zero(self):
         # Pair 009 lesson, direct test of _hedge: the maker leg never
         # filled, so the actual Arcus position is zero -- no hedge is sent.
@@ -507,6 +610,10 @@ class FakeArcus:
         self.open = []     # open order dicts
         self._seq = 0
         self.calls = []
+        self.read_calls = {"positions": 0, "open_orders": 0}
+        self.fills = []          # /v1/fills rows (normalized shape)
+        self.cancel_calls = []
+        self.cancel_ok = True    # False = ORDER_NOT_FOUND / refused
 
     def _row(self, symbol):
         q, avg = self.pos.get(symbol, (0.0, None))
@@ -515,11 +622,21 @@ class FakeArcus:
         return [{"side": "LONG" if q > 0 else "SHORT", "qty": abs(q),
                  "entry_price": avg, "mark_price": 100.0, "market": symbol}]
 
-    def get_positions(self, symbol):
-        return self._row(symbol)
+    def get_positions(self, symbol=None):
+        self.read_calls["positions"] += 1
+        if symbol is not None:
+            return self._row(symbol)
+        rows = []
+        for sym in list(self.pos):
+            rows.extend(self._row(sym))
+        return rows
 
-    def get_open_orders(self, symbol):
-        return [dict(o) for o in self.open if o["symbol"] == symbol]
+    def get_open_orders(self, symbol=None):
+        self.read_calls["open_orders"] += 1
+        rows = [dict(o, market=o["symbol"]) for o in self.open]
+        if symbol is not None:
+            rows = [o for o in rows if o["symbol"] == symbol]
+        return rows
 
     def place_maker(self, symbol, side, qty, price):
         self._seq += 1
@@ -552,8 +669,17 @@ class FakeArcus:
         return False
 
     def cancel_order(self, symbol, order_id):
+        self.cancel_calls.append((symbol, order_id))
+        if not self.cancel_ok:
+            return False  # ORDER_NOT_FOUND: NOT a confirmed cancel
+        if not any(o["order_id"] == order_id for o in self.open):
+            return False  # mirrors the real client post-2026-12-15
         self.open = [o for o in self.open if o["order_id"] != order_id]
         return True
+
+    def get_fills(self):
+        self.read_calls["fills"] = self.read_calls.get("fills", 0) + 1
+        return [dict(f) for f in self.fills]
 
     def place_market(self, symbol, side, qty, reduce_only=True):
         self.calls.append(("market", symbol, side, qty, reduce_only))
@@ -1575,9 +1701,6 @@ class TestLadderPairs(unittest.TestCase):
         self.assertEqual(pm.reconcile(), [])
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 
 class TestEntryReprice(unittest.TestCase):
     """Entry fill-speed (2026-12-14, user: '提速').
@@ -1936,3 +2059,645 @@ class TestSubAccountReads(unittest.TestCase):
         self.assertEqual(parse_args([]).pidfile, "")
         self.assertEqual(parse_args(["--pidfile", "/tmp/x.pid"]).pidfile,
                          "/tmp/x.pid")
+
+
+class TestArcusRateLimit(unittest.TestCase):
+    """2026-12-15: two bots + sampler on one egress IP emptied the
+    Arcus IP bucket (429s, stale-book maker rejections). Shared cache,
+    global request spacing, shared 429 backoff, stale-book guards,
+    and whole-account account reads."""
+
+    def _state(self, tmp):
+        from arcus_rate_limit import SharedArcusState
+        clock = [1000.0]
+        state = SharedArcusState(
+            Path(tmp) / "state",
+            clock=lambda: clock[0],
+            sleep=lambda sec: clock.__setitem__(0, clock[0] + sec))
+        return state, clock
+
+    def test_shared_cache_and_min_interval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state, clock = self._state(tmp)
+            d = state.begin_book_request("k", ttl_sec=5.0,
+                                         min_interval_sec=0.5,
+                                         stale_max_sec=20.0)
+            self.assertEqual(d["action"], "request")
+            state.record_book_success("k", {"bids": [[1, 1]], "asks": [[2, 1]]})
+            # Fresh hit: no request slot consumed.
+            d = state.begin_book_request("k", 5.0, 0.5, 20.0)
+            self.assertEqual(d["action"], "cache")
+            # Another symbol must wait out the global min interval.
+            clock[0] += 0.2
+            d = state.begin_book_request("other", 5.0, 0.5, 20.0)
+            self.assertEqual(d["action"], "request")
+            self.assertGreaterEqual(clock[0], 1000.5)
+
+    def test_backoff_sequence_and_stale_serving(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state, clock = self._state(tmp)
+            state.record_book_success("k", {"bids": [[1, 1]], "asks": [[2, 1]]})
+            self.assertEqual(state.record_429(None), 2.0)
+            clock[0] += 3.0
+            self.assertEqual(state.record_429(None), 5.0)
+            clock[0] += 6.0
+            self.assertEqual(state.record_429(30.0), 30.0)  # server hint wins
+            d = state.begin_book_request("k", 5.0, 0.5, 20.0)
+            self.assertEqual(d["action"], "backoff")
+            self.assertIsNotNone(d["payload"])  # stale inside 20s
+            clock[0] += 25.0  # book now >20s old, backoff still active
+            d = state.begin_book_request("k", 5.0, 0.5, 20.0)
+            self.assertEqual(d["action"], "backoff")
+            self.assertIsNone(d["payload"])
+
+    def _fetcher(self, tmp, opener):
+        from arcus_rate_limit import SharedArcusState
+        from books import Fetcher
+        f = Fetcher(None, arcus_state=SharedArcusState(Path(tmp) / "state"))
+        f.arcus_opener = opener
+        return f
+
+    def test_fetcher_cache_hit_makes_no_second_request(self):
+        import io
+
+        class _Opener:
+            def __init__(self):
+                self.calls = 0
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                payload = json.dumps(
+                    {"bids": [["100", "10"]], "asks": [["100.1", "10"]]})
+                return io.BytesIO(payload.encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            opener = _Opener()
+            f = self._fetcher(tmp, opener)
+            b1 = f.arcus_book("NVDA-USD")
+            b2 = f.arcus_book("NVDA-USD")
+            self.assertEqual(opener.calls, 1)
+            self.assertFalse(b1.stale)
+            self.assertFalse(b2.stale)
+            self.assertEqual(b2.best_bid, 100.0)
+
+    def test_fetcher_429_no_retry_and_stale_fallback(self):
+        import io
+        from books import HttpStatusError
+
+        class _Opener:
+            def __init__(self):
+                self.calls = 0
+                self.fail = False
+
+            def open(self, req, timeout=None):
+                self.calls += 1
+                if self.fail:
+                    raise HttpStatusError(429, 2.0)
+                payload = json.dumps(
+                    {"bids": [["100", "10"]], "asks": [["100.1", "10"]]})
+                return io.BytesIO(payload.encode())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            opener = _Opener()
+            f = self._fetcher(tmp, opener)
+            f.arcus_book("NVDA-USD")
+            # Expire the cache, then 429: exactly one attempt (no retry),
+            # stale book served marked stale.
+            f.arcus_cache_ttl_sec = -1.0
+            opener.fail = True
+            book = f.arcus_book("NVDA-USD")
+            self.assertTrue(book.stale)
+            self.assertEqual(opener.calls, 2)
+            # Backoff active: no further request at all.
+            book = f.arcus_book("NVDA-USD")
+            self.assertTrue(book.stale)
+            self.assertEqual(opener.calls, 2)
+
+    def test_stale_sample_never_signals_or_records(self):
+        eng = warm_engine(mid=5.0)
+        n_before = eng.window.n if hasattr(eng.window, "n") else None
+        s = sample(T0 + 200 * 60, mid=10.0, sell_e=9.0, buy_e=11.0)
+        s = Sample(**{**s.__dict__, "a_age": 9.0, "arcus_stale": True})
+        sig = eng.evaluate(s)
+        self.assertEqual(sig.direction, "NONE")
+        self.assertIn("stale Arcus book", sig.reason)
+        if n_before is not None:
+            self.assertEqual(eng.window.n, n_before)
+
+    def test_stale_book_not_used_for_maker_pricing(self):
+        stale = Book(venue="arcus", symbol="NVDA",
+                     bids=[Level(99.9, 100.0)], asks=[Level(100.0, 100.0)],
+                     fetched_ts=1.0, stale=True)
+        view = BookMarketView({"NVDA": (book("lighter_rh", "NVDA", 100.0, 100.1),
+                                        stale)})
+        self.assertIsNone(view.arcus_bid("NVDA"))
+        self.assertIsNone(view.arcus_ask("NVDA"))
+        # VWAP bound remains available for taker/rescue paths.
+        self.assertIsNotNone(view.arcus_vwap("NVDA", BUY, 1.0))
+
+    def test_sync_whole_account_one_read_per_kind(self):
+        ex = live_executor()
+        ex.arcus_map = {a: {"symbol": f"{a}-USD"}
+                        for a in ("NVDA", "AMD", "CRCL")}
+        ex._arcus.pos["AMD-USD"] = (0.5, 200.0)
+        ex.sync(force=True)
+        self.assertEqual(ex._arcus.read_calls,
+                         {"positions": 1, "open_orders": 1})
+        self.assertAlmostEqual(ex.positions[("arcus", "AMD")].qty, 0.5)
+        self.assertAlmostEqual(ex.positions[("arcus", "NVDA")].qty, 0.0)
+        # Positions-only sync spends no open-orders read.
+        ex.sync(force=True, kinds={"positions"})
+        self.assertEqual(ex._arcus.read_calls,
+                         {"positions": 2, "open_orders": 1})
+
+    def test_poll_maker_reads_positions_only_when_order_gone(self):
+        ex = live_executor()
+        ex.start()
+        pm = PairManager(ex, exec_cfg())
+        view = live_view()
+        pair = pm.open_pair("NVDA", "SHORT", "maker", view, T0, 6.0)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        before = dict(ex._arcus.read_calls)
+        pm.on_tick(view, T0 + 1, lambda p: False)
+        # Still resting: one open-orders read, no positions read.
+        self.assertEqual(ex._arcus.read_calls["open_orders"],
+                         before["open_orders"] + 1)
+        self.assertEqual(ex._arcus.read_calls["positions"],
+                         before["positions"])
+        oid = ex._arcus.open[0]["order_id"]
+        self.assertTrue(ex._arcus.fill_order(oid, 99.95))
+        pm.on_tick(view, T0 + 2, lambda p: False)
+        self.assertEqual(pair.status, "OPEN")
+        self.assertGreater(ex._arcus.read_calls["positions"],
+                           before["positions"])
+
+
+class TestMakerIndexLag(unittest.TestCase):
+    """2026-12-15 NVDA-1 (bot1) / AMD-3 (bot2) naked legs: a maker
+    order absent from openOrders ~1s after placement (venue index
+    lag) was judged UNKNOWN + HALT; the orders were in fact resting
+    and filled minutes later with no hedge. Guards: 90s grace for a
+    never-seen order, 3 consecutive gone polls for a seen order,
+    /v1/fills adjudication before UNKNOWN, and cancel-unconfirmed
+    never reprices / taker-fallbacks / aborts."""
+
+    def _open(self, cfg=None):
+        ex = live_executor()
+        ex.start()
+        risk = RiskManager()
+        pm = PairManager(ex, cfg or exec_cfg(), risk=risk)
+        view = live_view()
+        now = time.time()
+        pair = pm.open_pair("NVDA", "SHORT", "maker", view, now, 6.0)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        return ex, pm, risk, view, pair, now
+
+    def test_young_unseen_order_stays_new_then_appears_and_fills(self):
+        ex, pm, risk, view, pair, now = self._open()
+        resting = list(ex._arcus.open)
+        ex._arcus.open.clear()  # index lag: resting but not listed
+        for dt in (1, 5, 30):
+            pm.on_tick(view, now + dt, lambda p: False)
+            self.assertEqual(pair.status, "OPENING_MAKER")
+            self.assertEqual(ex.orders[pair.maker_order_id].status, "NEW")
+            self.assertFalse(risk.state.halted)
+        ex._arcus.open.extend(resting)  # indexed at last
+        pm.on_tick(view, now + 31, lambda p: False)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        self.assertTrue(ex._refs[pair.maker_order_id]["seen_open"])
+        oid = ex._arcus.open[0]["order_id"]
+        self.assertTrue(ex._arcus.fill_order(oid, 99.95))
+        pm.on_tick(view, now + 32, lambda p: False)
+        self.assertEqual(pair.status, "OPEN")  # hedged, no naked leg
+        self.assertFalse(risk.state.halted)
+
+    def test_young_unseen_fill_caught_by_position_during_grace(self):
+        ex, pm, risk, view, pair, now = self._open()
+        oid = ex._arcus.open[0]["order_id"]
+        ex._arcus.fill_order(oid, 99.95)  # filled before ever indexed
+        pm.on_tick(view, now + 1, lambda p: False)
+        self.assertEqual(pair.status, "OPEN")
+        self.assertFalse(risk.state.halted)
+
+    def test_never_seen_past_grace_no_fill_is_unknown(self):
+        ex, pm, risk, view, pair, now = self._open()
+        ex._arcus.open.clear()
+        # Age the order past the 90s grace (poll uses wall clock).
+        ex.orders[pair.maker_order_id].ts = now - 200
+        ex._refs[pair.maker_order_id]["placed_ts"] = now - 200
+        pm.on_tick(view, now + 1, lambda p: False)
+        self.assertEqual(pair.status, "NEEDS_REVIEW")
+        self.assertTrue(risk.state.halted)
+        self.assertGreaterEqual(ex._arcus.read_calls.get("fills", 0), 1)
+
+    def test_seen_then_gone_needs_three_confirm_polls(self):
+        ex, pm, risk, view, pair, now = self._open()
+        pm.on_tick(view, now + 1, lambda p: False)  # seen_open
+        ex._arcus.open.clear()  # vanishes, no fill, no position change
+        for dt in (2, 3):
+            pm.on_tick(view, now + dt, lambda p: False)
+            self.assertEqual(pair.status, "OPENING_MAKER",
+                             f"gone poll at +{dt}s must not judge yet")
+            self.assertFalse(risk.state.halted)
+        pm.on_tick(view, now + 4, lambda p: False)  # 3rd gone poll
+        self.assertEqual(pair.status, "NEEDS_REVIEW")
+        self.assertTrue(risk.state.halted)
+
+    def test_fills_hit_judges_filled_not_unknown(self):
+        ex, pm, risk, view, pair, now = self._open()
+        oid = pair.maker_order_id
+        qty = ex.orders[oid].qty
+        ex._arcus.open.clear()
+        ex.orders[oid].ts = now - 200
+        ex._refs[oid]["placed_ts"] = now - 200
+        # Position read shows nothing, but fills prove the fill.
+        ex._arcus.fills = [{"order_id": oid, "client_id": None,
+                            "size": qty, "price": 99.90}]
+        filled = ex.poll_maker_fills(view)
+        self.assertEqual([o.order_id for o in filled], [oid])
+        order = ex.orders[oid]
+        self.assertEqual(order.status, "FILLED")
+        self.assertAlmostEqual(order.filled_qty, qty)
+        self.assertAlmostEqual(order.avg_price, 99.90)  # fills, not limit
+
+    def test_fills_read_failure_never_judges_unknown(self):
+        ex, pm, risk, view, pair, now = self._open()
+        ex._arcus.open.clear()
+        ex.orders[pair.maker_order_id].ts = now - 200
+        ex._refs[pair.maker_order_id]["placed_ts"] = now - 200
+
+        def _boom():
+            raise RuntimeError("429 shared backoff")
+
+        ex._arcus.get_fills = _boom
+        pm.on_tick(view, now + 1, lambda p: False)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        self.assertFalse(risk.state.halted)
+
+    def test_cancel_unconfirmed_blocks_reprice(self):
+        cfg = exec_cfg(maker_reprice_sec=10, max_maker_reprices=30)
+        ex, pm, risk, view, pair, now = self._open(cfg)
+        first_id = pair.maker_order_id
+        maker_calls = [c for c in ex._arcus.calls if c[0] == "maker"]
+        ex._arcus.cancel_ok = False  # ORDER_NOT_FOUND: may still rest
+        moved = BookMarketView({"NVDA": (
+            book("lighter_rh", "NVDA", 100.00, 100.10, 1000.0),
+            book("arcus", "NVDA", 100.00, 100.10, 1000.0))})
+        pm.on_tick(moved, now + 11, lambda p: False, lambda p: True)
+        self.assertEqual(pair.status, "OPENING_MAKER")  # not ABORTED
+        self.assertEqual(pair.maker_order_id, first_id)  # no replacement
+        self.assertEqual(pair.reprices, 0)
+        self.assertEqual(
+            [c for c in ex._arcus.calls if c[0] == "maker"], maker_calls)
+        self.assertEqual(ex.orders[first_id].status, "NEW")
+        self.assertFalse(risk.state.halted)
+        # Once the cancel confirms, the reprice proceeds.
+        ex._arcus.cancel_ok = True
+        pm.on_tick(moved, now + 12, lambda p: False, lambda p: True)
+        self.assertEqual(pair.reprices, 1)
+        self.assertNotEqual(pair.maker_order_id, first_id)
+
+    def test_cancel_unconfirmed_blocks_window_taker_fallback(self):
+        cfg = exec_cfg(maker_window_sec=60)
+        ex, pm, risk, view, pair, now = self._open(cfg)
+        ex._arcus.cancel_ok = False
+        pm.on_tick(view, now + 61, lambda p: True)  # taker would clear
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        self.assertEqual(
+            [c for c in ex._arcus.calls if c[0] == "market"], [])
+        self.assertFalse(risk.state.halted)
+
+    def test_cancel_unconfirmed_escalates_to_halt_after_120s(self):
+        cfg = exec_cfg(maker_reprice_sec=10, max_maker_reprices=30)
+        ex, pm, risk, view, pair, now = self._open(cfg)
+        ex._arcus.cancel_ok = False
+        moved = BookMarketView({"NVDA": (
+            book("lighter_rh", "NVDA", 100.00, 100.10, 1000.0),
+            book("arcus", "NVDA", 100.00, 100.10, 1000.0))})
+        pm.on_tick(moved, now + 11, lambda p: False, lambda p: True)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        pm.on_tick(moved, now + 11 + 121, lambda p: False, lambda p: True)
+        self.assertEqual(pair.status, "NEEDS_REVIEW")
+        self.assertTrue(risk.state.halted)
+
+    def test_executor_cancel_order_not_found_keeps_new(self):
+        ex, pm, risk, view, pair, now = self._open()
+        ex._arcus.cancel_ok = False
+        self.assertFalse(ex.cancel(pair.maker_order_id))
+        self.assertEqual(ex.orders[pair.maker_order_id].status, "NEW")
+
+    def test_client_cancel_order_not_found_is_not_confirmed(self):
+        from arcus_client import ArcusClientError, ArcusLiveClient
+        c = ArcusLiveClient.__new__(ArcusLiveClient)
+        c.address = "0x2a323c1233c5d008c70eabcc9316c8539d1aca17"
+        c.account_index = 1
+        c.market_id = lambda symbol: 28
+        c._load_key = lambda: (type("K", (), {
+            "sign": lambda self, b: b"\x00" * 64})(), "ab" * 32)
+
+        def _post(path, body, headers):
+            raise ArcusClientError(
+                "arcus POST /v1/cancelOrder -> HTTP 400: ORDER_NOT_FOUND")
+
+        c._post_signed = _post
+        self.assertFalse(c.cancel_order("NVDA-USD", "deadbeef"))
+
+    def test_client_get_fills_carries_account_index(self):
+        from arcus_client import ArcusLiveClient
+        c = ArcusLiveClient.__new__(ArcusLiveClient)
+        c.address = "0x2a323c1233c5d008c70eabcc9316c8539d1aca17"
+        c.account_index = 1
+        c.urls = []
+        c._get_json = lambda url: (c.urls.append(url), {"fills": [{
+            "orderId": "abc", "clientId": "arb-x", "marketDisplayName":
+            "NVDA-USD", "side": "BUY", "size": "0.5", "price": "124.33",
+            "fee": "0", "closedPnl": "0", "role": "MAKER",
+            "remainingSize": "0", "createdAt": 1797285627802930}]})[1]
+        rows = c.get_fills()
+        self.assertIn("/v1/fills?", c.urls[0])
+        self.assertIn("accountIndex=1", c.urls[0])
+        self.assertEqual(rows[0]["order_id"], "abc")
+        self.assertEqual(str(rows[0]["price"]), "124.33")
+
+
+class TestTgPushBackoff(unittest.TestCase):
+    """2026-12-15: tg_push retried every 20s through a Telegram 429
+    without reading retry_after, keeping the flood limit alive for
+    hours; then waiting exactly retry_after (~35s) and retrying
+    every ~1 min kept it alive 05:58-13:17+. Now: parse
+    retry_after, send nothing during the window, and consecutive
+    429s climb a 5/15/30/60min ladder (max with retry_after);
+    exponential backoff on other consecutive failures."""
+
+    def setUp(self):
+        import tg_push
+        self.tg = tg_push
+        tg_push._reset_send_state()
+        self.clock = [1000.0]
+        self.calls = []
+
+    def tearDown(self):
+        self.tg._reset_send_state()
+
+    def _send(self, api):
+        return self.tg.send_message(
+            "tok", "chat", "hi", api=api, sleep=lambda s: None,
+            clock=lambda: self.clock[0])
+
+    def test_parse_retry_after(self):
+        self.assertEqual(self.tg.parse_retry_after(
+            {"ok": False, "error_code": 429,
+             "parameters": {"retry_after": 123}}), 123.0)
+        self.assertIsNone(self.tg.parse_retry_after({"ok": False}))
+        self.assertIsNone(self.tg.parse_retry_after(None))
+
+    def test_429_waits_retry_after_and_sends_nothing(self):
+        def api(token, method, params):
+            self.calls.append(method)
+            raise self.tg.TelegramRateLimited(600)
+
+        self.assertFalse(self._send(api))
+        self.assertEqual(len(self.calls), 1)  # no in-loop retry burst
+        self.assertAlmostEqual(
+            self.tg.send_blocked_remaining(self.clock[0]), 600.0)
+        # Inside the window: suppressed without touching the API.
+        self.clock[0] += 300
+        self.assertFalse(self._send(api))
+        self.assertEqual(len(self.calls), 1)
+        # After the window the queued alert goes out.
+        self.clock[0] += 301
+        ok_api = lambda token, method, params: (
+            self.calls.append(method), {"ok": True})[1]
+        self.assertTrue(self._send(ok_api))
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.tg.send_blocked_remaining(self.clock[0]),
+                         0.0)
+
+    def test_429_payload_shape_and_cap(self):
+        def api(token, method, params):
+            return {"ok": False, "error_code": 429,
+                    "parameters": {"retry_after": 99999}}
+
+        self.assertFalse(self._send(api))
+        self.assertAlmostEqual(
+            self.tg.send_blocked_remaining(self.clock[0]),
+            self.tg.MAX_BACKOFF_SEC)
+
+    def test_consecutive_429_climbs_ladder_and_resets(self):
+        def api(token, method, params):
+            raise self.tg.TelegramRateLimited(35)
+
+        waits = []
+        for _ in range(5):
+            self.assertFalse(self._send(api))
+            waits.append(self.tg.send_blocked_remaining(self.clock[0]))
+            self.clock[0] += waits[-1] + 1  # wait it out, 429 again
+        # retry_after=35 never wins over the ladder; cap holds at 60min.
+        self.assertEqual(waits, [300.0, 900.0, 1800.0, 3600.0, 3600.0])
+        # Success resets the ladder: next 429 starts back at 5min.
+        ok_api = lambda token, method, params: {"ok": True}
+        self.assertTrue(self._send(ok_api))
+        self.assertFalse(self._send(api))
+        self.assertAlmostEqual(
+            self.tg.send_blocked_remaining(self.clock[0]), 300.0)
+
+    def test_consecutive_failures_back_off_exponentially(self):
+        def api(token, method, params):
+            raise RuntimeError("connection reset")
+
+        waits = []
+        for _ in range(3):
+            self.assertFalse(self._send(api))
+            waits.append(self.tg.send_blocked_remaining(self.clock[0]))
+            self.clock[0] += waits[-1] + 1  # wait it out, fail again
+        self.assertEqual(waits, [20.0, 40.0, 80.0])
+
+
+class _StubWsFeed:
+    """In-memory ArcusWsFills stand-in: tests push events directly."""
+
+    def __init__(self):
+        self._events = []
+        import threading
+        self.wake = threading.Event()
+
+    def push(self, *events):
+        self._events.extend(events)
+        self.wake.set()
+
+    def drain(self):
+        events, self._events = self._events, []
+        self.wake.clear()
+        return events
+
+    def has_pending(self):
+        return bool(self._events)
+
+
+def ws_fill(order_id, client_id, size, price, remaining, trade_id="t1",
+            side="BUY", snapshot=False):
+    return {"kind": "fill", "trade_id": trade_id, "order_id": order_id,
+            "client_id": client_id, "market": "NVDA-USD", "side": side,
+            "size": size, "price": price, "remaining": remaining,
+            "created_at_us": int(T0 * 1e6), "recv_ts": T0,
+            "is_snapshot": snapshot}
+
+
+class TestArcusWsFastPath(unittest.TestCase):
+    """WS userFills/orders push -> immediate hedge (2026-12-15 latency
+    fix). REST poll stays the fallback; these tests pin the fast path
+    semantics: strict matching, partial fills, dedupe, terminal
+    events, and no REST position re-read on the hedge."""
+
+    def _open_pair(self):
+        ex = live_executor()
+        ex.start()
+        ex.arcus_ws = _StubWsFeed()
+        pm = PairManager(ex, exec_cfg())
+        view = live_view()
+        pair = pm.open_pair("NVDA", "SHORT", "maker", view, T0, 6.0)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        oid = ex._arcus.open[0]["order_id"]
+        cid = ex._arcus.open[0]["client_id"]
+        return ex, pm, view, pair, oid, cid
+
+    def test_ws_fill_hedges_immediately_without_position_reread(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        # Venue fills the maker; WS pushes it. No on_tick / REST poll.
+        ex._arcus.fill_order(oid, 99.95)
+        reads_before = dict(ex._arcus.read_calls)
+        ex.arcus_ws.push(ws_fill(oid, cid, pair.qty, 99.95, 0.0))
+        advanced = pm.advance_ws_fills(view, T0 + 1)
+        self.assertEqual(advanced, 1)
+        self.assertEqual(pair.status, "OPEN")
+        self.assertAlmostEqual(pair.legs["arcus"]["qty"], pair.qty)
+        self.assertAlmostEqual(pair.legs["arcus"]["avg_price"], 99.95)
+        self.assertAlmostEqual(ex.get_position("lighter_rh", "NVDA").qty,
+                               -pair.qty)
+        # Hedge sized from the WS execution report: no Arcus position
+        # re-read happened on the fast path.
+        self.assertEqual(ex._arcus.read_calls["positions"],
+                         reads_before["positions"])
+
+    def test_ws_partial_fill_waits_then_hedges_full(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        half = pair.qty / 2
+        ex.arcus_ws.push(ws_fill(oid, cid, half, 99.95, half, "t1"))
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 1), 0)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        order = ex.orders[pair.maker_order_id]
+        self.assertAlmostEqual(order.filled_qty, half)
+        ex._arcus.fill_order(oid, 99.95)
+        ex.arcus_ws.push(ws_fill(oid, cid, half, 99.95, 0.0, "t2"))
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 2), 1)
+        self.assertEqual(pair.status, "OPEN")
+        self.assertAlmostEqual(pair.legs["arcus"]["qty"], pair.qty)
+
+    def test_ws_snapshot_replay_dedupes_by_trade_id(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        half = pair.qty / 2
+        ev = ws_fill(oid, cid, half, 99.95, half, "t1")
+        ex.arcus_ws.push(ev, dict(ev, is_snapshot=True))
+        pm.advance_ws_fills(view, T0 + 1)
+        order = ex.orders[pair.maker_order_id]
+        self.assertAlmostEqual(order.filled_qty, half)  # not double
+        self.assertEqual(pair.status, "OPENING_MAKER")
+
+    def test_ws_unmatched_events_ignored(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        ex.arcus_ws.push(
+            ws_fill("other-order", "other-cid", pair.qty, 99.95, 0.0),
+            ws_fill(oid, cid, pair.qty, 99.95, 0.0, side="SELL"),
+            {"kind": "order", "order_id": "nope", "client_id": "",
+             "market": "NVDA-USD", "side": "BUY", "status": "FILLED",
+             "filled_size": pair.qty, "remaining": 0.0,
+             "avg_fill_price": 99.95, "price": 99.95,
+             "updated_at_us": None, "recv_ts": T0, "is_snapshot": False})
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 1), 0)
+        self.assertEqual(pair.status, "OPENING_MAKER")
+        self.assertEqual(ex.orders[pair.maker_order_id].status, "NEW")
+
+    def test_ws_order_filled_event_hedges(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        ex._arcus.fill_order(oid, 99.95)
+        ex.arcus_ws.push(
+            {"kind": "order", "order_id": oid, "client_id": cid,
+             "market": "NVDA-USD", "side": "BUY", "status": "FILLED",
+             "filled_size": pair.qty, "remaining": 0.0,
+             "avg_fill_price": 99.95, "price": 99.95,
+             "updated_at_us": None, "recv_ts": T0, "is_snapshot": False})
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 1), 1)
+        self.assertEqual(pair.status, "OPEN")
+
+    def test_ws_cancel_after_partial_hedges_actual(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        half = pair.qty / 2
+        ex.arcus_ws.push(
+            ws_fill(oid, cid, half, 99.95, half, "t1"),
+            {"kind": "order", "order_id": oid, "client_id": cid,
+             "market": "NVDA-USD", "side": "BUY", "status": "CANCELLED",
+             "filled_size": half, "remaining": half,
+             "avg_fill_price": 99.95, "price": 99.95,
+             "updated_at_us": None, "recv_ts": T0, "is_snapshot": False})
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 1), 1)
+        self.assertEqual(pair.status, "OPEN")
+        self.assertAlmostEqual(pair.qty, half)
+        self.assertAlmostEqual(pair.legs["lighter_rh"]["qty"], half)
+
+    def test_ws_cancel_no_fill_aborts(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        ex.arcus_ws.push(
+            {"kind": "order", "order_id": oid, "client_id": cid,
+             "market": "NVDA-USD", "side": "BUY", "status": "CANCELLED",
+             "filled_size": 0.0, "remaining": pair.qty,
+             "avg_fill_price": None, "price": 99.95,
+             "updated_at_us": None, "recv_ts": T0, "is_snapshot": False})
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 1), 1)
+        self.assertEqual(pair.status, "ABORTED")
+        self.assertEqual(ex._lighter.calls, [])
+
+    def test_ws_exit_fill_closes_lighter(self):
+        ex, pm, view, pair, oid, cid = self._open_pair()
+        ex._arcus.fill_order(oid, 99.95)
+        ex.arcus_ws.push(ws_fill(oid, cid, pair.qty, 99.95, 0.0))
+        pm.advance_ws_fills(view, T0 + 1)
+        self.assertEqual(pair.status, "OPEN")
+        pm.request_close(pair, view, T0 + 2, "test exit")
+        self.assertEqual(pair.status, "CLOSING_MAKER")
+        exit_oid = ex._arcus.open[0]["order_id"]
+        exit_cid = ex._arcus.open[0]["client_id"]
+        ex._arcus.fill_order(exit_oid, 100.05)
+        ex.arcus_ws.push(ws_fill(exit_oid, exit_cid, pair.qty, 100.05,
+                                 0.0, "t-exit", side="SELL"))
+        self.assertEqual(pm.advance_ws_fills(view, T0 + 3), 1)
+        self.assertEqual(pair.status, "CLOSED")
+
+    def test_parse_frame_shapes(self):
+        from arcus_ws import parse_frame
+        fills = parse_frame(
+            {"type": "channel_data", "channel": "userFills",
+             "accountIndex": 1, "market": "NVDA-USD",
+             "contents": {"isSnapshot": False, "fills": [
+                 {"tradeId": "9", "orderId": "o1", "clientId": "c1",
+                  "marketDisplayName": "NVDA-USD", "side": "BUY",
+                  "size": "0.2", "price": "99.95", "remainingSize": "0",
+                  "createdAt": 123}]}}, recv_ts=T0)
+        self.assertEqual(len(fills), 1)
+        self.assertEqual(fills[0]["kind"], "fill")
+        self.assertEqual(fills[0]["remaining"], 0.0)
+        orders = parse_frame(
+            {"type": "subscribed", "channel": "orders", "accountIndex": 0,
+             "contents": {"isSnapshot": True,
+                          "openOrders": [{"orderId": "o2", "status": "OPEN",
+                                          "side": "SELL"}],
+                          "recentClosedOrders": [
+                              {"orderId": "o3", "status": "FILLED",
+                               "side": "BUY", "filledSize": "0.2",
+                               "avgFillPrice": "99.95"}]}}, recv_ts=T0)
+        self.assertEqual([o["status"] for o in orders], ["OPEN", "FILLED"])
+        self.assertTrue(all(o["is_snapshot"] for o in orders))
+        self.assertEqual(parse_frame({"type": "connected"}, T0), [])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

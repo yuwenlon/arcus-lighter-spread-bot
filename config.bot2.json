@@ -1,89 +1,92 @@
 {
-    "arcus": {
-        "account_index": 1,
-        "address": "0x2a323c1233c5d008c70eabcc9316c8539d1aca17",
-        "key_env": "ARCUS_SPREAD_SUB_KEY",
-        "key_path": "/root/spread-bot/arcus_sub.key",
-        "proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env"
-    },
-    "assets": [
-        "NVDA",
-        "SNDK",
-        "AMD",
-        "SPY",
-        "AAPL",
-        "CRCL",
-        "QQQ"
+  "arcus": {
+    "account_index": 1,
+    "address": "0x2a323c1233c5d008c70eabcc9316c8539d1aca17",
+    "key_env": "ARCUS_SPREAD_SUB_KEY",
+    "key_path": "/root/spread-bot/arcus_sub.key",
+    "proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env"
+  },
+  "assets": [
+    "NVDA",
+    "SNDK",
+    "AMD",
+    "SPY",
+    "AAPL",
+    "CRCL",
+    "QQQ"
+  ],
+  "capital_usdt": 75.0,
+  "dry_run": false,
+  "execution": {
+    "maker_aggress_bps": 0.75,
+    "maker_reprice_sec": 10,
+    "maker_window_sec": 300,
+    "max_maker_reprices": 30,
+    "notional_usd": 500.0,
+    "taker_slippage_bps": 2.0
+  },
+  "fees_bps": {
+    "arcus_maker": 0.0,
+    "arcus_taker": 2.25,
+    "lighter_maker": 0.0,
+    "lighter_taker": 0.0
+  },
+  "journal_db": "trades_bot2.db",
+  "ladder": {
+    "exit_drop_bps": 2.0,
+    "levels_bps": [
+      4.0,
+      6.0,
+      8.0
     ],
-    "capital_usdt": 75.0,
-    "dry_run": false,
-    "execution": {
-        "maker_aggress_bps": 0.75,
-        "maker_reprice_sec": 10,
-        "maker_window_sec": 300,
-        "max_maker_reprices": 30,
-        "notional_usd": 500.0,
-        "taker_slippage_bps": 2.0
-    },
-    "fees_bps": {
-        "arcus_maker": 0.0,
-        "arcus_taker": 2.25,
-        "lighter_maker": 0.0,
-        "lighter_taker": 0.0
-    },
-    "journal_db": "trades_bot2.db",
-    "ladder": {
-        "exit_drop_bps": 2.0,
-        "levels_bps": [
-            4.0,
-            6.0,
-            8.0
-        ],
-        "max_open_assets": 2,
-        "max_tranches_per_asset": 3,
-        "per_tranche_notional_usd": 80.0
-    },
-    "leverage": 5,
-    "lighter": {
-        "account_index": 281474976707955,
-        "api_key_index": 5,
-        "key_env": "LIGHTER_RH_SPREAD_SUB_KEY",
-        "key_path": "/root/spread-bot/lighter_sub.key"
-    },
-    "live_rehearsed": true,
-    "live_rehearsed_note": "bot #2 sub-accounts, user approved dual-run 2026-12-14; per-tranche $80/leg x3 tranches (raised from $26.67 on 2026-12-14 19:29 user instruction), ladder 4/6/8 cap 10 (changed from 5/7/9 cap 11 on 2026-12-14 19:33 user choice), short_only, capital 75, journal trades_bot2.db; smoke on sub-accounts before launch",
-    "margin_mode": "cross",
     "max_open_assets": 2,
     "max_tranches_per_asset": 3,
-    "per_leg_notional_usd": 80.0,
-    "risk": {
-        "consecutive_losses_pause": 3,
-        "cooldown_after_close_sec": 120,
-        "market_open_guard_min": 5,
-        "max_loss_per_pair_usd": 2.0,
-        "max_loss_usd": 10.0,
-        "max_open_assets": 2,
-        "max_pairs_per_symbol": 3,
-        "min_order_notional_usd": 5.0,
-        "pause_after_loss_sec": 3600
-    },
-    "sampling": {
-        "arcus_proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env",
-        "interval_sec": 3.0,
-        "lighter_ws": true,
-        "no_proxy": false,
-        "notional_usd": 500.0
-    },
-    "strategy": {
-        "adverse_selection_bps": 1.0,
-        "entry_dev_cap_bps": 10.0,
-        "exit_spread_narrow_bps": 0.0,
-        "max_hold_hours": 24.0,
-        "min_window_minutes": 30.0,
-        "one_min_min_samples": 5,
-        "one_min_seconds": 60,
-        "short_only": true,
-        "target_profit_bps": 2.0,
-        "window_hours": 4.0
-    }
+    "per_tranche_notional_usd": 80.0
+  },
+  "leverage": 5,
+  "lighter": {
+    "account_index": 281474976707955,
+    "api_key_index": 5,
+    "key_env": "LIGHTER_RH_SPREAD_SUB_KEY",
+    "key_path": "/root/spread-bot/lighter_sub.key"
+  },
+  "live_rehearsed": true,
+  "live_rehearsed_note": "bot #2 sub-accounts, user approved dual-run 2026-12-14; per-tranche $80/leg x3 tranches (raised from $26.67 on 2026-12-14 19:29 user instruction), ladder 4/6/8 cap 10 (changed from 5/7/9 cap 11 on 2026-12-14 19:33 user choice), short_only, capital 75, journal trades_bot2.db; smoke on sub-accounts before launch",
+  "margin_mode": "cross",
+  "max_open_assets": 2,
+  "max_tranches_per_asset": 3,
+  "per_leg_notional_usd": 80.0,
+  "risk": {
+    "consecutive_losses_pause": 3,
+    "cooldown_after_close_sec": 120,
+    "market_open_guard_min": 5,
+    "max_loss_per_pair_usd": 2.0,
+    "max_loss_usd": 10.0,
+    "max_open_assets": 2,
+    "max_pairs_per_symbol": 3,
+    "min_order_notional_usd": 5.0,
+    "pause_after_loss_sec": 3600
+  },
+  "sampling": {
+    "arcus_proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env",
+    "interval_sec": 3.0,
+    "lighter_ws": true,
+    "no_proxy": false,
+    "notional_usd": 500.0,
+    "arcus_book_cache_ttl_sec": 5.0,
+    "arcus_book_min_interval_sec": 0.5,
+    "arcus_book_stale_max_sec": 20.0
+  },
+  "strategy": {
+    "adverse_selection_bps": 1.0,
+    "entry_dev_cap_bps": 10.0,
+    "exit_spread_narrow_bps": 0.0,
+    "max_hold_hours": 24.0,
+    "min_window_minutes": 30.0,
+    "one_min_min_samples": 5,
+    "one_min_seconds": 60,
+    "short_only": true,
+    "target_profit_bps": 2.0,
+    "window_hours": 4.0
+  }
 }

@@ -18,11 +18,12 @@
     "capital_usdt": 90.0,
     "dry_run": false,
     "execution": {
-        "maker_reprice_sec": 60,
+        "maker_reprice_sec": 10,
         "maker_window_sec": 300,
-        "max_maker_reprices": 3,
+        "max_maker_reprices": 30,
         "notional_usd": 500.0,
-        "taker_slippage_bps": 2.0
+        "taker_slippage_bps": 2.0,
+        "maker_aggress_bps": 0.75
     },
     "fees_bps": {
         "arcus_maker": 0.0,
@@ -47,10 +48,10 @@
         "market_open_guard_min": 5,
         "max_loss_per_pair_usd": 2.0,
         "max_loss_usd": 10.0,
-        "max_open_pairs": 1,
         "max_pairs_per_symbol": 1,
         "min_order_notional_usd": 5.0,
-        "pause_after_loss_sec": 3600
+        "pause_after_loss_sec": 3600,
+        "max_open_assets": 1
     },
     "sampling": {
         "arcus_proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env",

@@ -47,6 +47,8 @@ from decimal import Decimal
 
 import requests
 
+from arcus_rate_limit import SharedArcusState
+
 DEFAULT_BASE_URL = "https://api.arcus.xyz"
 TESTNET_BASE_URL = "https://api.testnet.arcus.xyz"
 
@@ -70,7 +72,8 @@ class ArcusLiveClient:
     def __init__(self, *, key_path: str | None = None, key_env: str | None = None,
                  address: str = "", account_index: int = 0,
                  base_url: str = DEFAULT_BASE_URL,
-                 proxy_url: str | None = None) -> None:
+                 proxy_url: str | None = None,
+                 rate_state: SharedArcusState | None = None) -> None:
         self._key_path = key_path
         self._key_env = key_env
         self.address = (address or "").strip()
@@ -82,6 +85,9 @@ class ArcusLiveClient:
         self._api_key = None
         self._markets_cache = None
         self._markets_cache_ts = 0.0
+        # Shared cross-process 429 backoff (books + account reads, one
+        # egress IP). Order writes are weight-0 and never blocked by it.
+        self._rate_state = rate_state or SharedArcusState()
 
     # -- key ------------------------------------------------------------
     def _load_key(self):
@@ -111,7 +117,35 @@ class ArcusLiveClient:
         return self.address
 
     # -- HTTP -----------------------------------------------------------
+    def _state_call(self, method: str, *args):
+        try:
+            return getattr(self._rate_state, method)(*args)
+        except Exception:  # noqa: BLE001 -- degrade, never crash trading
+            return None
+
+    @staticmethod
+    def _retry_after_sec(resp) -> float | None:
+        try:
+            ms = float(resp.json().get("retryAfterMs") or 0)
+            if ms > 0:
+                return ms / 1000.0
+        except Exception:  # noqa: BLE001
+            pass
+        hdr = resp.headers.get("Retry-After")
+        try:
+            return float(hdr) if hdr else None
+        except (TypeError, ValueError):
+            return None
+
     def _get_json(self, path: str, attempts: int = 3) -> dict:
+        # Shared 429 backoff: while another process (or this one) is
+        # rate-limited, account reads wait it out instead of spending
+        # more of the empty IP bucket. Fail fast; callers fail closed.
+        remaining = self._state_call("backoff_remaining") or 0.0
+        if remaining > 0:
+            raise ArcusClientError(
+                f"arcus GET {path} -> HTTP 429 shared backoff "
+                f"{remaining:.0f}s (not sent)")
         url = self.base_url + path
         last_err = None
         for i in range(attempts):
@@ -119,11 +153,20 @@ class ArcusLiveClient:
                 resp = requests.get(url, headers={"Accept": "application/json",
                                                   "Accept-Encoding": "identity"},
                                     timeout=15, proxies=self._proxies)
+                if resp.status_code == 429:
+                    backoff = self._state_call(
+                        "record_429", self._retry_after_sec(resp))
+                    raise ArcusClientError(
+                        f"arcus GET {path} -> HTTP 429 rate limited"
+                        + (f", shared backoff {backoff:.0f}s"
+                           if backoff else ""))
                 if resp.status_code >= 400:
                     raise ArcusClientError(
                         f"arcus GET {path} -> HTTP {resp.status_code}: "
                         f"{resp.text[:300]}")
-                return resp.json()
+                payload = resp.json()
+                self._state_call("record_success")
+                return payload
             except requests.exceptions.RequestException as e:
                 last_err = e
                 if i < attempts - 1:
@@ -201,7 +244,7 @@ class ArcusLiveClient:
     # -- public reads ---------------------------------------------------
     def markets(self) -> dict:
         if (self._markets_cache is None
-                or time.time() - self._markets_cache_ts > 60):
+                or time.time() - self._markets_cache_ts > 300):
             d = self._get_json("/v1/markets")
             rows = {m.get("marketDisplayName") or m.get("market"): m
                     for m in d.get("markets", [])}
@@ -234,13 +277,17 @@ class ArcusLiveClient:
                                f"{sorted(row.keys())}")
 
     # -- account reads --------------------------------------------------
-    def get_positions(self, symbol: str) -> list[dict]:
+    def get_positions(self, symbol: str | None = None) -> list[dict]:
         """Empty list when flat. Raises ArcusClientError on 403 (not
-        whitelisted) -- the preflight turns that into a clear blocker."""
+        whitelisted) -- the preflight turns that into a clear blocker.
+        No symbol = whole sub-account in ONE list read (rate-limit fix:
+        per-market reads multiplied list weight by the asset count)."""
         addr = self._require_address()
-        d = self._get_json(
-            f"/v1/positions?address={addr}&accountIndex={self.account_index}"
-            f"&market={symbol}")
+        path = (f"/v1/positions?address={addr}"
+                f"&accountIndex={self.account_index}")
+        if symbol:
+            path += f"&market={symbol}"
+        d = self._get_json(path)
         container = d.get("positions", {})
         rows = list(container.values()) if isinstance(container, dict) \
             else (container if isinstance(container, list) else [])
@@ -260,11 +307,14 @@ class ArcusLiveClient:
             })
         return out
 
-    def get_open_orders(self, symbol: str) -> list[dict]:
+    def get_open_orders(self, symbol: str | None = None) -> list[dict]:
+        """No symbol = whole sub-account in ONE list read."""
         addr = self._require_address()
-        d = self._get_json(
-            f"/v1/openOrders?address={addr}&accountIndex={self.account_index}"
-            f"&market={symbol}")
+        path = (f"/v1/openOrders?address={addr}"
+                f"&accountIndex={self.account_index}")
+        if symbol:
+            path += f"&market={symbol}"
+        d = self._get_json(path)
         rows = d.get("orders", [])
         if isinstance(rows, dict):
             rows = list(rows.values())
@@ -279,11 +329,49 @@ class ArcusLiveClient:
             out.append({
                 "order_id": r.get("orderId", r.get("id")),
                 "client_id": r.get("clientId"),
+                "market": r.get("marketDisplayName") or r.get("market"),
                 "side": side,
                 "qty": Decimal(str(qty)) if qty is not None else None,
                 "price": (Decimal(str(r["price"]))
                           if r.get("price") is not None else None),
                 "status": r.get("status"),
+            })
+        return out
+
+    def get_fills(self) -> list[dict]:
+        """Executed fills for THIS sub-account, newest first (read-only).
+        Used to adjudicate a maker order that left openOrders with no
+        position change: a matching orderId here means it FILLED even
+        if the position read lagged. accountIndex is required, same as
+        positions/openOrders. createdAt is microseconds since epoch."""
+        addr = self._require_address()
+        d = self._get_json(
+            f"/v1/fills?address={addr}&accountIndex={self.account_index}")
+        rows = d.get("fills", [])
+        if isinstance(rows, dict):
+            rows = list(rows.values())
+        out = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            out.append({
+                "order_id": r.get("orderId"),
+                "client_id": r.get("clientId"),
+                "market": r.get("marketDisplayName") or r.get("market"),
+                "side": r.get("side"),
+                "size": (Decimal(str(r["size"]))
+                         if r.get("size") is not None else None),
+                "price": (Decimal(str(r["price"]))
+                          if r.get("price") is not None else None),
+                "fee": (Decimal(str(r["fee"]))
+                        if r.get("fee") is not None else None),
+                "closed_pnl": (Decimal(str(r["closedPnl"]))
+                               if r.get("closedPnl") is not None else None),
+                "role": r.get("role"),
+                "remaining_size": (Decimal(str(r["remainingSize"]))
+                                   if r.get("remainingSize") is not None
+                                   else None),
+                "created_at": r.get("createdAt"),
             })
         return out
 
@@ -400,7 +488,13 @@ class ArcusLiveClient:
                 f"/v1/cancelOrder?address={addr}", body, headers)
         except ArcusClientError as e:
             if "ORDER_NOT_FOUND" in str(e):
-                return True  # already filled / cancelled / never placed
+                # NOT a confirmed cancel. A young order may not be
+                # indexed yet while it is in fact resting and later
+                # fills (2026-12-15 NVDA-1/AMD-3 naked legs: treating
+                # this as 'already gone' is the bug). Return False;
+                # the executor keeps the order NEW and poll/fills
+                # adjudicate. Never mark CANCELLED from this.
+                return False
             raise
         return status in (200, 202)
 

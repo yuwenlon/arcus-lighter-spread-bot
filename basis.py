@@ -51,6 +51,11 @@ class Book:
     symbol: str
     bids: list[Level]  # high to low
     asks: list[Level]  # low to high
+    # Arcus REST books carry their fetch time; stale=True means the book
+    # was served from the shared cache during a 429 backoff / fetch
+    # failure and must never price an order (2026-12-15 rate-limit fix).
+    fetched_ts: float | None = None
+    stale: bool = False
 
     @property
     def best_bid(self) -> float | None:
@@ -117,6 +122,7 @@ class Sample:
     a_mid: float | None = None
     e_age: float | None = None
     a_age: float | None = None
+    arcus_stale: bool = False
 
 
 def is_crossed_book(s: Sample, eps: float = 1e-9) -> bool:
@@ -135,7 +141,8 @@ def is_crossed_book(s: Sample, eps: float = 1e-9) -> bool:
 
 def sample_from_books(asset: str, lighter: Book, arcus: Book, notional: float,
                       ts: float | None = None, e_age: float | None = None,
-                      a_age: float | None = None) -> Sample | None:
+                      a_age: float | None = None,
+                      arcus_stale: bool = False) -> Sample | None:
     """Two books -> one sample. None when either side lacks depth for the
     reference notional."""
     eb, ea, ab, aa = lighter.best_bid, lighter.best_ask, arcus.best_bid, arcus.best_ask
@@ -155,6 +162,7 @@ def sample_from_books(asset: str, lighter: Book, arcus: Book, notional: float,
         buy_e=(e_buy - a_sell) * k,
         e_spread=(ea - eb) / e_mid * 10_000, a_spread=(aa - ab) / a_mid * 10_000,
         notional=float(notional), e_mid=e_mid, a_mid=a_mid, e_age=e_age, a_age=a_age,
+        arcus_stale=arcus_stale,
     )
 
 

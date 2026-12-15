@@ -106,11 +106,22 @@ class BookMarketView:
         return ((l_book.best_bid + l_book.best_ask) / 2
                 + (a_book.best_bid + a_book.best_ask) / 2) / 2
 
+    def _arcus_fresh(self, asset: str) -> bool:
+        book = self._pair(asset)[1]
+        if getattr(book, "stale", False):
+            return False
+        fetched = getattr(book, "fetched_ts", None)
+        return fetched is None or time.time() - fetched <= 6.0
+
     def arcus_bid(self, asset: str) -> float | None:
-        return self._pair(asset)[1].best_bid
+        # Maker pricing must use a fresh book: a stale touch is how
+        # POST_ONLY_WOULD_CROSS rejections happen. VWAP below stays
+        # available for taker/rescue bounds, where the venue executes
+        # at market and the stale figure is only a sanity bound.
+        return self._pair(asset)[1].best_bid if self._arcus_fresh(asset) else None
 
     def arcus_ask(self, asset: str) -> float | None:
-        return self._pair(asset)[1].best_ask
+        return self._pair(asset)[1].best_ask if self._arcus_fresh(asset) else None
 
     def arcus_vwap(self, asset: str, side: str, qty: float) -> float | None:
         book = self._pair(asset)[1]
@@ -256,6 +267,10 @@ class DryRunExecutor:
                     filled.append(order)
         return filled
 
+    def apply_ws_events(self) -> list[Order]:
+        """Dry-run has no venue push feed; fills simulate in poll."""
+        return []
+
     def _fill_maker(self, order: Order) -> None:
         order.status = "FILLED"
         order.filled_qty = order.qty
@@ -326,6 +341,25 @@ class LiveExecutor:
         self._seq = itertools.count(1)
         self._last_sync = 0.0
         self._started = False
+        # Maker index-lag guards (2026-12-15 NVDA-1 / AMD-3 naked legs):
+        # a just-placed order can be missing from openOrders for a while
+        # (venue index lag) while it is in fact resting and later fills.
+        # Judging that first absence as UNKNOWN + HALT left both legs
+        # naked when the orders filled minutes later. A never-seen order
+        # younger than the grace stays NEW; a seen-then-gone order needs
+        # consecutive gone polls; either way fills are checked before
+        # UNKNOWN is judged.
+        self.maker_index_grace_sec = 90.0
+        self.maker_gone_confirm_polls = 3
+        # Arcus WS fill push (2026-12-15 latency fix): background feed
+        # of userFills/orders events; the main thread drains it via
+        # apply_ws_events() and hedges immediately instead of waiting
+        # for the next ~6.5s cycle. REST poll_maker_fills stays as the
+        # fallback reconciler -- WS is an accelerator, never the only
+        # path. config execution.arcus_ws=false disables it.
+        self.arcus_ws = None
+        self._arcus_ws_enabled = bool(
+            config.get("execution", {}).get("arcus_ws", True))
 
     # -- preflight (config level, no network) ---------------------------
     def ensure_live_ready(self) -> list[str]:
@@ -354,15 +388,178 @@ class LiveExecutor:
         if self._lighter is not None:
             self._lighter.start()
         self._started = True
+        self._start_arcus_ws()
         self.sync(force=True)
 
+    def _start_arcus_ws(self) -> None:
+        """Start the Arcus fill-push feed. Fail-safe: any failure logs
+        and leaves REST polling as the only (previous) path."""
+        if not self._arcus_ws_enabled or self._arcus is None:
+            return
+        try:
+            from arcus_ws import ArcusWsFills
+            address = getattr(self._arcus, "address", "") or \
+                self.config.get("arcus", {}).get("address", "")
+            if not address:
+                self._log("arcus WS fill feed skipped: no address")
+                return
+            index = int(getattr(self._arcus, "account_index",
+                                self.config.get("arcus", {})
+                                .get("account_index", 0)))
+            ws_url = self.config.get("arcus", {}).get("ws_url")
+            if not ws_url:
+                base = getattr(self._arcus, "base_url", "") or ""
+                if base.startswith("https://"):
+                    ws_url = "wss://" + base[len("https://"):] + \
+                        "/v1/ws?compression=0"
+            self.arcus_ws = ArcusWsFills(address, index, ws_url=ws_url)
+            self.arcus_ws.start()
+            self._log(f"arcus WS fill feed starting (accountIndex={index})")
+        except Exception as exc:  # noqa: BLE001 -- degrade to polling
+            self.arcus_ws = None
+            self._log(f"arcus WS fill feed unavailable ({exc}); "
+                      f"REST polling only")
+
     def stop(self) -> None:
+        if self.arcus_ws is not None:
+            try:
+                self.arcus_ws.stop()
+            except Exception:
+                pass
+            self.arcus_ws = None
         if self._lighter is not None:
             try:
                 self._lighter.stop()
             except Exception:
                 pass
         self._started = False
+
+    # -- Arcus WS fill push (accelerator; REST poll is the fallback) ---
+    @property
+    def ws_wake_event(self):
+        """threading.Event set on every queued WS event, or None."""
+        return self.arcus_ws.wake if self.arcus_ws is not None else None
+
+    def ws_has_pending(self) -> bool:
+        return bool(self.arcus_ws is not None
+                    and self.arcus_ws.has_pending())
+
+    def apply_ws_events(self) -> list[Order]:
+        """Drain queued Arcus WS events into maker-order state.
+
+        Returns maker orders that became terminal (FILLED / CANCELLED /
+        REJECTED) from these events, for PairManager to advance at
+        once. Matching is strict: only a currently-NEW Arcus maker
+        order, matched by venue orderId or clientId, same side. Fill
+        events dedupe by tradeId (snapshot replays after reconnect
+        are inert); a partial fill only accumulates filled_qty -- the
+        order turns FILLED when remainingSize hits 0, or when a
+        terminal order event arrives with fills on record (partial
+        fill then cancel: hedge the actual filled qty, same as the
+        REST poll path). Events for anything else are ignored: the
+        REST poll remains the reconciler of record."""
+        if self.arcus_ws is None:
+            return []
+        events = self.arcus_ws.drain()
+        if not events:
+            return []
+        terminal: list[Order] = []
+        for ev in events:
+            order = self._match_ws_order(ev)
+            if order is None or order.status != "NEW":
+                continue
+            ref = self._refs.setdefault(order.order_id, {})
+            if ev["kind"] == "fill":
+                self._apply_ws_fill(order, ref, ev)
+            elif ev["kind"] == "order":
+                self._apply_ws_order_event(order, ref, ev)
+            if order.status in ("FILLED", "CANCELLED", "REJECTED") \
+                    and order not in terminal:
+                terminal.append(order)
+        return terminal
+
+    def _match_ws_order(self, ev: dict) -> Order | None:
+        oid = ev.get("order_id") or ""
+        cid = ev.get("client_id") or ""
+        for order in list(self.orders.values()):
+            if order.venue != "arcus" or order.status != "NEW":
+                continue
+            ref = self._refs.get(order.order_id, {})
+            if oid and oid in (order.order_id, str(ref.get("order_id"))):
+                pass
+            elif cid and cid == str(ref.get("client_id") or ""):
+                pass
+            else:
+                continue
+            if ev.get("side") and ev["side"] != order.side:
+                continue
+            if ev.get("market") and ref.get("symbol") \
+                    and ev["market"] != ref["symbol"]:
+                continue
+            return order
+        return None
+
+    def _apply_ws_fill(self, order: Order, ref: dict, ev: dict) -> None:
+        seen = ref.setdefault("ws_trade_ids", set())
+        trade_id = ev.get("trade_id") or ""
+        if trade_id and trade_id in seen:
+            return
+        if trade_id:
+            seen.add(trade_id)
+        size = float(ev.get("size") or 0.0)
+        if size <= 0:
+            return
+        prev_qty = order.filled_qty
+        prev_notional = prev_qty * (order.avg_price or 0.0)
+        order.filled_qty = min(prev_qty + size, order.qty)
+        if ev.get("price") is not None and order.filled_qty > 0:
+            order.avg_price = (prev_notional + size * float(ev["price"])) \
+                / order.filled_qty
+        ref["ws_last_fill_recv_ts"] = ev.get("recv_ts")
+        ref["ws_last_fill_created_us"] = ev.get("created_at_us")
+        remaining = ev.get("remaining")
+        if remaining is not None and remaining <= 0:
+            order.status = "FILLED"
+            self._log(f"{order.order_id} FILLED via WS userFills "
+                      f"({order.filled_qty} @ {order.avg_price})")
+
+    def _apply_ws_order_event(self, order: Order, ref: dict,
+                              ev: dict) -> None:
+        status = ev.get("status") or ""
+        if status in ("OPEN", "NEW", "PARTIALLY_FILLED"):
+            ref["seen_open"] = True
+            ref["gone_polls"] = 0
+            return
+        if status == "FILLED":
+            filled = ev.get("filled_size")
+            if filled is not None and filled > order.filled_qty:
+                order.filled_qty = min(filled, order.qty)
+            if order.filled_qty <= 0:
+                order.filled_qty = order.qty
+            if ev.get("avg_fill_price") is not None:
+                order.avg_price = float(ev["avg_fill_price"])
+            elif order.avg_price is None:
+                order.avg_price = order.price
+            order.status = "FILLED"
+            self._log(f"{order.order_id} FILLED via WS orders "
+                      f"({order.filled_qty} @ {order.avg_price})")
+            return
+        if status in ("CANCELLED", "CANCELED", "REJECTED", "EXPIRED"):
+            if order.filled_qty > 0:
+                # Partial fill, then terminal: hedge what actually
+                # filled (REST poll does the same via position move).
+                if order.avg_price is None:
+                    order.avg_price = order.price
+                order.status = "FILLED"
+                self._log(f"{order.order_id} {status} via WS after "
+                          f"partial fill {order.filled_qty} -- FILLED "
+                          f"for the filled qty")
+            else:
+                order.status = "CANCELLED" if "CANCEL" in status \
+                    else "REJECTED"
+                order.error = f"venue {status} (WS orders)"
+                self._log(f"{order.order_id} {order.status} via WS "
+                          f"orders (no fill)")
 
     def available_margin(self) -> tuple[float | None, float | None]:
         """(Lighter available balance, Arcus free collateral) in USDG.
@@ -425,46 +622,72 @@ class LiveExecutor:
 
     # -- venue sync -----------------------------------------------------
     def sync(self, assets: list[str] | None = None,
-             venues: list[str] | None = None, force: bool = False) -> None:
+             venues: list[str] | None = None, force: bool = False,
+             kinds: set[str] | None = None) -> None:
         """Refresh positions + open orders from the venues into
         self.positions / self._venue_open. Raises LiveNotReady on any venue
-        read failure (fail-closed: callers must not act on stale state)."""
+        read failure (fail-closed: callers must not act on stale state).
+
+        Arcus account reads are ONE list call per kind for the whole
+        sub-account (2026-12-15 rate-limit fix: the old per-asset loop
+        spent 14 list reads per startup sync and 2 per reconcile cycle,
+        which helped empty the shared IP bucket). kinds restricts the
+        read to {"positions"} or {"open_orders"} when only one is
+        needed."""
         now = time.time()
         if not force and now - self._last_sync < self.sync_interval_sec:
             return
         self._last_sync = now
         tracked = list(assets) if assets else list(self.arcus_map.keys())
         want = set(venues) if venues else {"arcus", "lighter_rh"}
+        want_kinds = set(kinds) if kinds else {"positions", "open_orders"}
         errors: list[str] = []
         if "arcus" in want and self._arcus is not None:
-            for asset in tracked:
-                for k in [k for k in self._venue_open
-                          if k.startswith(f"arcus:{asset}:")]:
-                    del self._venue_open[k]
+            symbol_to_asset = {
+                (row or {}).get("symbol"): asset
+                for asset, row in self.arcus_map.items()
+                if (row or {}).get("symbol")}
+            if "positions" in want_kinds:
                 try:
-                    symbol = self._arcus_symbol(asset)
-                except LiveNotReady:
-                    continue
-                try:
-                    rows = self._arcus.get_positions(symbol)
-                    if not rows:
-                        self.positions[("arcus", asset)] = Position("arcus", asset)
+                    rows = self._arcus.get_positions()
+                    for asset in self.arcus_map:
+                        self.positions[("arcus", asset)] = Position(
+                            "arcus", asset)
                     for row in rows:
-                        qty = float(row["qty"]) * (1 if row["side"] == "LONG" else -1)
+                        asset = symbol_to_asset.get(row.get("market"))
+                        if asset is None:
+                            continue
+                        qty = float(row["qty"]) * (
+                            1 if row["side"] == "LONG" else -1)
                         avg = row.get("entry_price")
                         self.positions[("arcus", asset)] = Position(
                             "arcus", asset, qty=qty,
                             avg_price=float(avg) if avg is not None else None)
-                    for row in self._arcus.get_open_orders(symbol):
-                        key = str(row.get("order_id") or row.get("client_id") or "")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"Arcus positions: {exc}")
+            if "open_orders" in want_kinds:
+                try:
+                    rows = self._arcus.get_open_orders()
+                    for k in [k for k in self._venue_open
+                              if k.startswith("arcus:")]:
+                        del self._venue_open[k]
+                    for row in rows:
+                        asset = symbol_to_asset.get(
+                            row.get("market") or row.get("symbol"))
+                        if asset is None:
+                            continue
+                        key = str(row.get("order_id")
+                                  or row.get("client_id") or "")
                         if key:
                             self._venue_open[f"arcus:{asset}:{key}"] = dict(row)
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"Arcus {asset}: {exc}")
+                    errors.append(f"Arcus open orders: {exc}")
         if "lighter_rh" in want and self._lighter is not None:
             seen: set[str] = set()
             try:
-                for row in self._lighter.get_positions():
+                pos_rows = (self._lighter.get_positions()
+                            if "positions" in want_kinds else [])
+                for row in pos_rows:
                     sym = row.get("symbol")
                     if sym is None:
                         continue
@@ -472,16 +695,22 @@ class LiveExecutor:
                     self.positions[("lighter_rh", sym)] = Position(
                         "lighter_rh", sym, qty=float(row["qty"] or 0.0),
                         avg_price=row.get("avg_entry_price"))
-                for asset in tracked:
-                    if asset not in seen:
-                        self.positions[("lighter_rh", asset)] = Position("lighter_rh", asset)
+                if "positions" in want_kinds:
+                    for asset in tracked:
+                        if asset not in seen:
+                            self.positions[("lighter_rh", asset)] = Position(
+                                "lighter_rh", asset)
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"Lighter positions: {exc}")
             try:
-                for k in [k for k in self._venue_open
-                          if k.startswith("lighter_rh:")]:
-                    del self._venue_open[k]
-                for row in self._lighter.get_open_orders():
+                if "open_orders" in want_kinds:
+                    rows = self._lighter.get_open_orders()
+                    for k in [k for k in self._venue_open
+                              if k.startswith("lighter_rh:")]:
+                        del self._venue_open[k]
+                else:
+                    rows = []
+                for row in rows:
                     key = str(row.get("client_order_index")
                               or row.get("order_index") or "")
                     sym = row.get("symbol") or ""
@@ -494,7 +723,7 @@ class LiveExecutor:
 
     def get_position(self, venue: str, asset: str) -> Position:
         """Live position (syncs first, interval-cached within a cycle)."""
-        self.sync(assets=[asset], venues=[venue])
+        self.sync(assets=[asset], venues=[venue], kinds={"positions"})
         return self.positions.get((venue, asset), Position(venue, asset))
 
     def _confirm_move(self, venue: str, asset: str, side: str,
@@ -507,7 +736,8 @@ class LiveExecutor:
         deadline = time.time() + timeout_sec
         while True:
             try:
-                self.sync(assets=[asset], venues=[venue], force=True)
+                self.sync(assets=[asset], venues=[venue], force=True,
+                          kinds={"positions"})
             except LiveNotReady:
                 pass
             pos = self.positions.get((venue, asset))
@@ -518,7 +748,11 @@ class LiveExecutor:
                 return True, (float(avg) if avg is not None else None)
             if time.time() >= deadline:
                 return False, None
-            time.sleep(1.0)
+            # 0.25s poll (was 1.0s): this confirm sits on the hedge
+            # path, so its granularity was up to ~1s of fill->hedge
+            # latency. Reads are position list calls, a handful per
+            # hedge, hedges are rare -- inside the Lighter budget.
+            time.sleep(0.25)
 
     # -- orders ---------------------------------------------------------
     def place_maker(self, venue: str, asset: str, side: str, qty: float,
@@ -573,7 +807,9 @@ class LiveExecutor:
         key = str(vid) if vid else f"cid:{resp.get('client_id')}"
         self._refs[key] = {"venue": "arcus", "symbol": symbol, "asset": asset,
                            "order_id": vid, "client_id": resp.get("client_id"),
-                           "qty": q, "side": side, "baseline_qty": baseline}
+                           "qty": q, "side": side, "baseline_qty": baseline,
+                           "placed_ts": now, "seen_open": False,
+                           "gone_polls": 0, "last_wait_log_ts": 0.0}
         if st == "FILLED":
             avg = resp.get("avg_price")
             order = Order(order_id=key, venue=venue, asset=asset, side=side,
@@ -723,10 +959,28 @@ class LiveExecutor:
                  else fill_px * (1 - worst_bps / 10_000))
         return self._taker(venue, asset, side, qty, worst, now)
 
+    def _order_age_sec(self, order: Order, ref: dict,
+                       now: float | None = None) -> float:
+        placed = ref.get("placed_ts") or order.ts or 0.0
+        if not placed:
+            return float("inf")
+        return (time.time() if now is None else now) - float(placed)
+
     def cancel(self, order_id: str) -> bool:
+        """True ONLY when the venue confirmed the cancel (or the order is
+        already terminal). ORDER_NOT_FOUND is NOT confirmation: a young
+        order may simply not be indexed yet while it is in fact resting
+        (2026-12-15 NVDA-1/AMD-3) -- marking it CANCELLED and placing a
+        replacement is how a double order / naked leg happens. Callers
+        must treat False as 'may still rest': no reprice, no taker
+        fallback, no ABORTED; wait for poll_maker_fills to resolve it
+        (seen -> gone confirm -> fills -> FILLED/UNKNOWN)."""
         order = self.orders.get(order_id)
         ref = self._refs.get(order_id, {})
         venue = (order.venue if order is not None else ref.get("venue"))
+        if order is not None and order.status in ("CANCELLED", "FILLED",
+                                                  "REJECTED"):
+            return True  # terminal: nothing rests under this id
         if venue == "arcus":
             symbol = ref.get("symbol")
             if not symbol and order is not None:
@@ -741,11 +995,17 @@ class LiveExecutor:
             try:
                 ok = self._arcus.cancel_order(symbol, vid)
             except Exception as exc:  # noqa: BLE001
-                self._log(f"cancel {order_id} failed: {exc}")
+                self._log(f"cancel {order_id} unconfirmed: {exc}")
                 return False
-            if ok and order is not None:
-                order.status = "CANCELLED"
-            return bool(ok)
+            if ok:
+                if order is not None:
+                    order.status = "CANCELLED"
+                return True
+            age = self._order_age_sec(order, ref) if order else -1.0
+            self._log(f"cancel {order_id} unconfirmed (ORDER_NOT_FOUND or "
+                      f"refused, age {age:.0f}s) -- order may still rest, "
+                      f"NOT marked CANCELLED")
+            return False
         if venue == "lighter_rh":
             # Lighter orders in this design are IOC takers; nothing rests.
             if order is not None:
@@ -753,9 +1013,56 @@ class LiveExecutor:
             return True
         return False
 
+    def _fills_for_order(self, order: Order,
+                         ref: dict) -> tuple[float, float | None] | None:
+        """(filled_qty, vwap_price) from Arcus /v1/fills for this order,
+        (0.0, None) when fills were read and none match, or None when
+        the fills read itself failed (caller must not judge UNKNOWN on
+        a failed read -- wait and retry next poll)."""
+        get_fills = getattr(self._arcus, "get_fills", None)
+        if get_fills is None:
+            return 0.0, None
+        try:
+            rows = get_fills()
+        except Exception as exc:  # noqa: BLE001
+            self._log(f"fills check for {order.order_id} failed: {exc}")
+            return None
+        want_ids = {str(order.order_id)}
+        if ref.get("order_id"):
+            want_ids.add(str(ref["order_id"]))
+        want_cids = {str(ref["client_id"])} if ref.get("client_id") else set()
+        qty = 0.0
+        notional = 0.0
+        for row in rows or []:
+            oid = str(row.get("order_id") or row.get("orderId") or "")
+            cid = str(row.get("client_id") or row.get("clientId") or "")
+            if oid not in want_ids and cid not in want_cids:
+                continue
+            size = float(row.get("size") or 0.0)
+            price = row.get("price")
+            qty += size
+            if price is not None:
+                notional += size * float(price)
+        if qty <= 0:
+            return 0.0, None
+        return qty, (notional / qty if notional > 0 else None)
+
     def poll_maker_fills(self, view) -> list[Order]:
         """Check resting Arcus maker orders against VENUE state (the book
-        view is only used by the dry-run simulator, not here)."""
+        view is only used by the dry-run simulator, not here).
+
+        Index-lag guards (2026-12-15 NVDA-1/AMD-3: orders absent from
+        openOrders ~1s after placement were judged UNKNOWN+HALT, then
+        filled minutes later as naked legs):
+          - never seen in openOrders and younger than the grace (90s):
+            stay NEW (position is still checked every poll, so a fill
+            during the grace is caught immediately);
+          - seen open, then gone with no position change: need
+            maker_gone_confirm_polls consecutive gone polls;
+          - before UNKNOWN is judged, /v1/fills is checked by orderId:
+            a matching fill means FILLED (qty/avg from fills), a failed
+            fills read means wait, only a clean no-fill read judges
+            UNKNOWN."""
         filled: list[Order] = []
         resting = [o for o in list(self.orders.values())
                    if o.status == "NEW" and o.venue == "arcus"]
@@ -763,7 +1070,11 @@ class LiveExecutor:
             return filled
         assets = sorted({o.asset for o in resting})
         try:
-            self.sync(assets=assets, venues=["arcus"], force=True)
+            # Open orders first (one list read); positions are read only
+            # when an order actually left the book, halving the account
+            # read rate while a maker rests (2026-12-15 rate-limit fix).
+            self.sync(assets=assets, venues=["arcus"], force=True,
+                      kinds={"open_orders"})
         except LiveNotReady as exc:
             self._log(f"poll_maker_fills sync failed: {exc}")
             return filled
@@ -773,32 +1084,88 @@ class LiveExecutor:
                 open_keys.add(k.rsplit(":", 1)[-1])
                 if row.get("clientId"):
                     open_keys.add(str(row["clientId"]))
-        for order in resting:
+                if row.get("client_id"):
+                    open_keys.add(str(row["client_id"]))
+
+        def _still_open(order: Order) -> bool:
             ref = self._refs.get(order.order_id, {})
-            still_open = (order.order_id in open_keys
-                          or str(ref.get("client_id") or "") in open_keys)
+            return (order.order_id in open_keys
+                    or str(ref.get("client_id") or "") in open_keys)
+
+        gone = [o for o in resting if not _still_open(o)]
+        if gone:
+            try:
+                self.sync(assets=assets, venues=["arcus"], force=True,
+                          kinds={"positions"})
+            except LiveNotReady as exc:
+                self._log(f"poll_maker_fills position sync failed: {exc}")
+                return filled
+        now = time.time()
+        for order in resting:
+            ref = self._refs.setdefault(order.order_id, {})
             pos = self.positions.get(("arcus", order.asset))
             base = float(ref.get("baseline_qty") or 0.0)
             cur = pos.qty if pos is not None else 0.0
             moved = (cur - base) if order.side == BUY else (base - cur)
-            if still_open:
+            if _still_open(order):
+                ref["seen_open"] = True
+                ref["gone_polls"] = 0
                 if moved > 0:
                     order.filled_qty = min(moved, order.qty)
                 continue
-            if moved <= 0:
-                order.status = "UNKNOWN"
-                order.error = ("maker order left the book with no position "
-                               "change -- outcome unknown, never re-sent")
-                self._log(f"{order.order_id} UNKNOWN: left book, no fill")
+            if moved > 0:
+                # Position moved: filled (possibly before the order was
+                # ever indexed). Fills, when readable, price it exactly;
+                # otherwise a resting limit fills at its limit price
+                # (the position average is a blend and is gone entirely
+                # once a close flattens the position).
+                order.filled_qty = min(moved, order.qty)
+                order.avg_price = order.price
+                fills = self._fills_for_order(order, ref)
+                if fills is not None and fills[0] > 0:
+                    order.filled_qty = min(fills[0], order.qty)
+                    if fills[1] is not None:
+                        order.avg_price = fills[1]
+                order.status = "FILLED"
+                filled.append(order)
                 continue
-            order.filled_qty = min(moved, order.qty)
-            # A resting limit order fills at its limit price (the maker
-            # sets the trade price). The position average is a blend and
-            # is gone entirely once a close flattens the position, so it
-            # cannot price exit fills.
-            order.avg_price = order.price
-            order.status = "FILLED"
-            filled.append(order)
+            age = self._order_age_sec(order, ref, now)
+            if not ref.get("seen_open") and age < self.maker_index_grace_sec:
+                if now - float(ref.get("last_wait_log_ts") or 0.0) >= 15.0:
+                    ref["last_wait_log_ts"] = now
+                    self._log(f"{order.order_id} not in openOrders yet "
+                              f"(age {age:.0f}s < grace "
+                              f"{self.maker_index_grace_sec:.0f}s) -- "
+                              f"index lag assumed, staying NEW")
+                continue
+            if ref.get("seen_open"):
+                ref["gone_polls"] = int(ref.get("gone_polls") or 0) + 1
+                if ref["gone_polls"] < self.maker_gone_confirm_polls:
+                    self._log(f"{order.order_id} gone from openOrders, no "
+                              f"fill (confirm {ref['gone_polls']}/"
+                              f"{self.maker_gone_confirm_polls}) -- waiting")
+                    continue
+            fills = self._fills_for_order(order, ref)
+            if fills is None:
+                continue  # fills unreadable: never judge UNKNOWN blind
+            if fills[0] > 0:
+                order.filled_qty = min(fills[0], order.qty)
+                order.avg_price = fills[1] if fills[1] is not None \
+                    else order.price
+                order.status = "FILLED"
+                self._log(f"{order.order_id} FILLED per /v1/fills "
+                          f"({order.filled_qty} @ {order.avg_price}) "
+                          f"despite no position change seen")
+                filled.append(order)
+                continue
+            order.status = "UNKNOWN"
+            order.error = ("maker order left the book with no position "
+                           "change and no fill in /v1/fills after index "
+                           "grace + gone confirmation -- outcome unknown, "
+                           "never re-sent")
+            self._log(f"{order.order_id} UNKNOWN: left book, no fill "
+                      f"(age {age:.0f}s, seen_open="
+                      f"{bool(ref.get('seen_open'))})")
         return filled
 
     def market_close(self, venue: str, asset: str, qty: float, view,
@@ -868,6 +1235,11 @@ class PairManager:
         # so a pair ID is never reused across restarts.
         for asset, start in (id_seed or {}).items():
             self._pair_seq[asset] = itertools.count(int(start) + 1)
+        # pair_id -> first ts a cancel went unconfirmed. While a cancel
+        # is unconfirmed the maker may still rest/fill, so the pair
+        # waits (no reprice / taker fallback / ABORTED); only a cancel
+        # unconfirmed for >120s escalates to NEEDS_REVIEW + HALT.
+        self._cancel_wait_since: dict[str, float] = {}
 
     def _emit(self, msg: str) -> None:
         self.on_event(msg)
@@ -878,6 +1250,20 @@ class PairManager:
         if side == BUY:
             return view.arcus_bid(asset)
         return view.arcus_ask(asset)
+
+    def _arcus_tick(self, asset: str) -> Decimal | None:
+        """Venue tick for maker pricing, from market metadata plumbed
+        through cfg["arcus_tick_sizes"] by bot.py (resolve_arcus_symbols
+        tickSize). None (dry-run/replay without metadata) keeps the
+        legacy unquantized formula."""
+        raw = (self.cfg.get("arcus_tick_sizes") or {}).get(asset)
+        if raw is None:
+            return None
+        try:
+            tick = Decimal(str(raw))
+        except Exception:  # noqa: BLE001
+            return None
+        return tick if tick > 0 else None
 
     def _maker_price(self, view, asset: str, side: str) -> float | None:
         """Aggressive maker price (Captain's fill-speed fix, 2026-12-13):
@@ -890,21 +1276,78 @@ class PairManager:
         5 min unfilled, then taker fallback). A price nearer the touch
         fills in seconds instead. Falls back to the passive touch when
         the spread is too narrow for the offset or a side is missing.
-        Never worse than the passive touch, never crossing (ALO would
-        reject a cross). The venue tick quantization (buys down, sells
-        up) can only move it further from the cross, never into one."""
+
+        Tick-aware clamp (2026-12-15 POST_ONLY_WOULD_CROSS fix): the
+        raw candidate can sit inside a narrow spread yet tick-quantize
+        onto the passive touch (AMD bid 414.32 / ask 414.36: sell
+        candidate 414.351 ceils to the 414.36 ask; buy candidate
+        414.329 floors to the 414.32 bid). Joining the touch leaves
+        zero buffer -- a one-tick move during placement latency makes
+        the post-only order cross and the venue rejects it (AMD-13,
+        CRCL-7). So with a known tick, pick the most aggressive TICK
+        price that stays strictly inside the spread: BUY at most
+        ask - 1 tick, SELL at least bid + 1 tick, still bounded by
+        maker_aggress_bps from the passive touch. A one-tick spread
+        has no interior tick, so join the passive touch (bid for BUY,
+        ask for SELL); _place_maker retries one tick more passive if
+        the market moves into it anyway. Wide spreads quantize to the
+        same sent price as before."""
         bid = view.arcus_bid(asset)
         ask = view.arcus_ask(asset)
         if bid is None or ask is None:
             return None
         a = float(self.cfg.get("maker_aggress_bps", 0.75)) / 10_000.0
+        tick = self._arcus_tick(asset)
+        if tick is None:
+            if side == BUY:
+                # min() takes the less aggressive of the two bounds: just
+                # inside the ask, or at most maker_aggress_bps above bid.
+                cand = min(ask * (1 - a), bid * (1 + a))
+                return cand if cand > bid else bid
+            cand = max(bid * (1 + a), ask * (1 - a))
+            return cand if cand < ask else ask
+        bid_d, ask_d = Decimal(str(bid)), Decimal(str(ask))
+        a_d = Decimal(str(a))
         if side == BUY:
-            # min() takes the less aggressive of the two bounds: just
-            # inside the ask, or at most maker_aggress_bps above the bid.
-            cand = min(ask * (1 - a), bid * (1 + a))
-            return cand if cand > bid else bid
-        cand = max(bid * (1 + a), ask * (1 - a))
-        return cand if cand < ask else ask
+            # Highest tick price that is <= ask - tick (never crosses,
+            # one tick of buffer) and <= bid + aggress bound.
+            cap = min(ask_d - tick, bid_d * (1 + a_d))
+            price = (cap / tick).to_integral_value(
+                rounding=ROUND_FLOOR) * tick
+            return float(price) if price >= bid_d else float(bid_d)
+        # Lowest tick price that is >= bid + tick and >= ask - aggress.
+        floor = max(bid_d + tick, ask_d * (1 - a_d))
+        price = (floor / tick).to_integral_value(
+            rounding=ROUND_CEILING) * tick
+        return float(price) if price <= ask_d else float(ask_d)
+
+    def _place_maker(self, pair: Pair, asset: str, side: str, qty: float,
+                     price: float, now: float) -> Order:
+        """Place the Arcus maker leg, retrying a POST_ONLY_WOULD_CROSS
+        rejection one tick more passive (max 2 retries).
+
+        Even a correctly clamped price can cross by arrival: the book
+        is up to ~5s cached and placement adds latency, so a one-tick
+        move into our price makes the venue reject it (AMD-13: sell
+        joined the 415.85 ask, bid reached it before arrival). The
+        rejection is clean (nothing rested, no fill), so stepping one
+        tick away from the cross and re-sending is safe; any other
+        rejection / UNKNOWN is returned untouched, fail-closed."""
+        order = self.ex.place_maker("arcus", asset, side, qty, price, now)
+        tick = self._arcus_tick(asset)
+        retries = 0
+        while (order.status == "REJECTED" and tick is not None
+               and retries < 2
+               and ("POST_ONLY" in (order.error or "")
+                    or "WOULD_CROSS" in (order.error or ""))):
+            retries += 1
+            step = float(tick) if side == SELL else -float(tick)
+            price = float(Decimal(str(price)) + Decimal(str(step)))
+            pair.log(f"maker {side} rejected POST_ONLY_WOULD_CROSS; "
+                     f"retry {retries}/2 one tick more passive @ {price}")
+            order = self.ex.place_maker("arcus", asset, side, qty,
+                                        price, now)
+        return order
 
     def open_pair(self, asset: str, direction: str, route: str, view,
                   now: float, entry_basis_bps: float, tranche: int = 1,
@@ -939,36 +1382,54 @@ class PairManager:
             pair.legs["arcus"] = {"side": maker_side, "qty": qty,
                                   "avg_price": arcus_fill.avg_price}
             return self._hedge(pair, view, now)
-        order = self.ex.place_maker("arcus", asset, maker_side, qty, price, now)
+        order = self._place_maker(pair, asset, maker_side, qty, price, now)
         pair.maker_order_id = order.order_id
-        pair.log(f"maker {maker_side} {qty:.4f} @ {price} ({order.order_id})")
+        pair.log(f"maker {maker_side} {qty:.4f} @ {order.price} "
+                 f"({order.order_id})")
         self.pairs[pair.pair_id] = pair
         return pair
 
-    def _hedge(self, pair: Pair, view, now: float) -> Pair:
+    def _hedge(self, pair: Pair, view, now: float,
+               actual_override: float | None = None) -> Pair:
         """Send the Lighter hedge, sized by the maker leg's ACTUAL position
         (pair 009 lesson). Zero actual position -> abort, no hedge is sent.
         Partial fill -> hedge only the actual qty. With the ladder, the
         Arcus position also holds earlier tranches on the same asset:
         subtract the Arcus legs already covered by other open pairs, so
-        this tranche hedges only its own new fill."""
-        pos = self.ex.get_position("arcus", pair.asset)
+        this tranche hedges only its own new fill.
+
+        actual_override: the venue-reported filled qty of THIS maker
+        order from the WS userFills push (remainingSize==0, matched by
+        orderId/clientId). That is the execution report itself, so it
+        sizes the hedge without the extra REST position re-read (the
+        re-read was ~0.1-0.4s of the fill->hedge latency). It is
+        tranche-specific by construction, so no covered subtraction.
+        REST reconcile still verifies legs vs venue positions on the
+        next cycle and halts on mismatch."""
         maker_side = BUY if pair.direction == "SHORT" else SELL
-        actual_total = pos.qty if maker_side == BUY else -pos.qty
-        covered = 0.0
-        for other in self.pairs.values():
-            if (other is not pair and other.asset == pair.asset
-                    and other.status in ("OPEN", "CLOSING_MAKER",
-                                         "OPENING_MAKER")
-                    and "arcus" in other.legs
-                    and other.legs["arcus"]["side"] == maker_side):
-                covered += other.legs["arcus"]["qty"]
-        actual = actual_total - covered
-        if actual <= 0:
-            pair.status = "ABORTED"
-            pair.log(f"hedge aborted: Arcus actual position is {pos.qty} "
-                     f"({covered:.4f} already covered by other tranches)")
-            return pair
+        if actual_override is not None:
+            actual = min(float(actual_override), pair.qty)
+            if actual <= 0:
+                pair.status = "ABORTED"
+                pair.log("hedge aborted: WS fill qty is 0")
+                return pair
+        else:
+            pos = self.ex.get_position("arcus", pair.asset)
+            actual_total = pos.qty if maker_side == BUY else -pos.qty
+            covered = 0.0
+            for other in self.pairs.values():
+                if (other is not pair and other.asset == pair.asset
+                        and other.status in ("OPEN", "CLOSING_MAKER",
+                                             "OPENING_MAKER")
+                        and "arcus" in other.legs
+                        and other.legs["arcus"]["side"] == maker_side):
+                    covered += other.legs["arcus"]["qty"]
+            actual = actual_total - covered
+            if actual <= 0:
+                pair.status = "ABORTED"
+                pair.log(f"hedge aborted: Arcus actual position is {pos.qty} "
+                         f"({covered:.4f} already covered by other tranches)")
+                return pair
         hedge_qty = min(actual, pair.qty)
         if hedge_qty < pair.qty:
             pair.log(f"maker filled only {actual:.4f} of {pair.qty:.4f}; "
@@ -1016,6 +1477,84 @@ class PairManager:
             elif pair.status == "CLOSING_MAKER":
                 self._tick_closing(pair, view, now, filled_ids)
 
+    def advance_ws_fills(self, view, now: float) -> int:
+        """Fast path: apply queued Arcus WS events and advance any pair
+        whose maker order just went terminal -- hedge/close NOW, not
+        at the next main cycle. Returns pairs advanced.
+
+        Only terminal maker outcomes are acted on (FILLED -> hedge or
+        Lighter close; CANCELLED/REJECTED -> the same branches the
+        cycle tick takes). Resting-order logic (reprice, window,
+        entry gate) stays on the cycle tick with a fresh sample:
+        taker_ok/entry_ok are never consulted here, so a stale view
+        cannot abort or chase an entry. The view only prices the
+        Lighter taker leg (caller passes a fresh single-asset book).
+        REST poll_maker_fills on the cycle remains the fallback if a
+        push is ever missed."""
+        apply_events = getattr(self.ex, "apply_ws_events", None)
+        if apply_events is None:
+            return 0
+        terminal = apply_events()
+        if not terminal:
+            return 0
+        terminal_ids = {o.order_id for o in terminal}
+        advanced = 0
+        for pair in list(self.pairs.values()):
+            if pair.maker_order_id not in terminal_ids:
+                continue
+            order = self.ex.orders.get(pair.maker_order_id)
+            if order is None:
+                continue
+            if pair.status == "OPENING_MAKER":
+                if order.status == "FILLED":
+                    pair.legs["arcus"] = {"side": order.side,
+                                          "qty": order.filled_qty,
+                                          "avg_price": order.avg_price}
+                    ref = getattr(self.ex, "_refs", {}).get(
+                        order.order_id, {})
+                    created_us = ref.get("ws_last_fill_created_us")
+                    latency = (f", fill->hedge "
+                               f"{(now - created_us / 1e6) * 1000:.0f}ms"
+                               if created_us else "")
+                    pair.log(f"maker filled {order.filled_qty:.4f} @ "
+                             f"{order.avg_price} (WS push{latency})")
+                    self._hedge(pair, view, now,
+                                actual_override=order.filled_qty)
+                else:
+                    self._tick_opening(pair, view, now, set(),
+                                       lambda p: False, None)
+                advanced += 1
+            elif pair.status == "CLOSING_MAKER":
+                self._tick_closing(pair, view, now, terminal_ids)
+                advanced += 1
+        return advanced
+
+    def _cancel_confirmed(self, pair: Pair, now: float,
+                          context: str) -> bool:
+        """Cancel the pair's maker; True only on venue confirmation.
+
+        Unconfirmed (ORDER_NOT_FOUND on a possibly-unindexed young
+        order, network error, refusal): the order may still rest and
+        fill, so the caller must NOT reprice, NOT taker-fallback and
+        NOT mark ABORTED -- it waits for the next tick, where
+        poll_maker_fills resolves the order (indexed again / FILLED /
+        UNKNOWN after grace+gone-confirm+fills). A cancel still
+        unconfirmed after 120s escalates fail-closed:
+        NEEDS_REVIEW + HALT (returns False; pair is terminal)."""
+        if self.ex.cancel(pair.maker_order_id):
+            self._cancel_wait_since.pop(pair.pair_id, None)
+            return True
+        since = self._cancel_wait_since.setdefault(pair.pair_id, now)
+        if now - since >= 120.0:
+            pair.status = "NEEDS_REVIEW"
+            pair.log(f"cancel unconfirmed for {now - since:.0f}s "
+                     f"({context}) -- maker may still rest; fail-closed")
+            self._halt(f"cancel unconfirmed >120s ({pair.pair_id})")
+        elif since == now:
+            pair.log(f"cancel unconfirmed ({context}); maker may still "
+                     f"rest -- waiting, no replacement order")
+        return False
+
     def _tick_opening(self, pair: Pair, view, now: float, filled_ids: set,
                       taker_ok, entry_ok=None) -> None:
         order = self.ex.orders.get(pair.maker_order_id)
@@ -1039,6 +1578,10 @@ class PairManager:
             pair.log("maker outcome UNKNOWN -- never re-sent; fail-closed")
             self._halt("maker order outcome unknown")
             return
+        if order.status == "CANCELLED":
+            pair.status = "ABORTED"
+            pair.log("maker cancelled (confirmed); pair aborted, no hedge")
+            return
         # Still resting: reprice on schedule, or fall back / abort on window.
         # The window is measured from the ORIGINAL open (opened_ts), not
         # from the last reprice: a reprice resets maker_placed_ts, so
@@ -1048,7 +1591,8 @@ class PairManager:
         # opened_ts the entry lasts at most maker_window_sec total, and
         # max_maker_reprices = window / reprice interval covers it exactly.
         if now - pair.opened_ts >= self.cfg["maker_window_sec"]:
-            self.ex.cancel(order.order_id)
+            if not self._cancel_confirmed(pair, now, "maker window expiry"):
+                return
             if taker_ok(pair):
                 pair.log("maker window expired; signal still clears taker "
                          "threshold -> taker fallback")
@@ -1075,20 +1619,23 @@ class PairManager:
             # clears the entry gate for this tranche/direction, abort
             # instead of repricing to a worse spread.
             if entry_ok is not None and not entry_ok(pair):
-                self.ex.cancel(order.order_id)
+                if not self._cancel_confirmed(pair, now,
+                                              "entry gate abort"):
+                    return
                 pair.status = "ABORTED"
                 pair.log("entry gate no longer clears; aborting, no chase")
                 return
             maker_side = BUY if pair.direction == "SHORT" else SELL
             new_price = self._maker_price(view, pair.asset, maker_side)
             if new_price is not None and new_price != order.price:
-                self.ex.cancel(order.order_id)
-                new_order = self.ex.place_maker("arcus", pair.asset, maker_side,
-                                                pair.qty, new_price, now)
+                if not self._cancel_confirmed(pair, now, "reprice"):
+                    return
+                new_order = self._place_maker(pair, pair.asset, maker_side,
+                                              pair.qty, new_price, now)
                 pair.maker_order_id = new_order.order_id
                 pair.maker_placed_ts = now
                 pair.reprices += 1
-                pair.log(f"repriced maker to {new_price} "
+                pair.log(f"repriced maker to {new_order.price} "
                          f"({pair.reprices}/{self.cfg['max_maker_reprices']})")
 
     def _tick_closing(self, pair: Pair, view, now: float, filled_ids: set) -> None:
@@ -1110,8 +1657,14 @@ class PairManager:
             pair.log("exit maker rejected; falling back to taker close")
             self._close_arcus_taker(pair, view, now)
             return
+        if order.status == "CANCELLED":
+            pair.log("exit maker cancelled (confirmed); taker close")
+            self._close_arcus_taker(pair, view, now)
+            return
         if now - pair.maker_placed_ts >= self.cfg["maker_window_sec"]:
-            self.ex.cancel(order.order_id)
+            if not self._cancel_confirmed(pair, now,
+                                          "exit maker window expiry"):
+                return
             pair.log("exit maker window expired; taker fallback")
             self._close_arcus_taker(pair, view, now)
 
@@ -1129,11 +1682,12 @@ class PairManager:
             pair.log("no Arcus touch price for exit; taker fallback")
             self._close_arcus_taker(pair, view, now)
             return
-        order = self.ex.place_maker("arcus", pair.asset, close_side,
-                                    pair.qty, price, now)
+        order = self._place_maker(pair, pair.asset, close_side,
+                                  pair.qty, price, now)
         pair.maker_order_id = order.order_id
         pair.maker_placed_ts = now
-        pair.log(f"exit maker {close_side} {pair.qty:.4f} @ {price} ({reason})")
+        pair.log(f"exit maker {close_side} {pair.qty:.4f} @ {order.price} "
+                 f"({reason})")
 
     def _close_arcus_taker(self, pair: Pair, view, now: float) -> None:
         arcus_leg = pair.legs.get("arcus", {})

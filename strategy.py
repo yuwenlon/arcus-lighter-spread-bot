@@ -131,6 +131,11 @@ class StrategyConfig:
     # Exits/stops are unaffected. Backtest 2026-12-13: SHORT reverted
     # 16/17, LONG 4/9 (small sample).
     short_only: bool = False
+    # Arcus book freshness (2026-12-15 rate-limit fix): a stale book
+    # (served from cache during a 429 backoff) or one older than this
+    # never signals and is never recorded into the means; timeout
+    # exits still fire. Normal shared-cache hits are <=5s old.
+    max_arcus_book_age_sec: float = 6.0
 
     @property
     def round_trip_maker_bps(self) -> float:
@@ -255,6 +260,32 @@ class SignalEngine:
         still fire on it (time-based; a stuck crossed feed must not
         trap a position past max hold)."""
         now = s.ts
+        stale_book = (s.arcus_stale or (s.a_age is not None
+                      and s.a_age > self.cfg.max_arcus_book_age_sec))
+        if stale_book:
+            # Same treatment as a crossed book: no price signal, not
+            # recorded, timeout exits still fire. Pricing an entry or
+            # exit maker off a stale Arcus book is how POST_ONLY_
+            # WOULD_CROSS rejections happened on 2026-12-14/15.
+            self._exit_confirm.clear()
+            for level_no in sorted(self.tranches):
+                tr = self.tranches[level_no]
+                if now - tr.opened_ts >= self.cfg.max_hold_hours * 3600:
+                    return Signal(self.asset, "EXIT", "-", 0.0, None,
+                                  self.cfg.maker_threshold_bps,
+                                  self._mean_before(),
+                                  "timeout exit (stale Arcus book "
+                                  "rejected for pricing)",
+                                  tranche=level_no,
+                                  exit_level_bps=tr.exit_level_bps)
+            return Signal(self.asset, "NONE", "-", 0.0, None,
+                          self.cfg.maker_threshold_bps,
+                          self._mean_before(),
+                          f"stale Arcus book rejected (age "
+                          f"{s.a_age:.0f}s); no signal, not recorded"
+                          if s.a_age is not None else
+                          "stale Arcus book rejected; "
+                          "no signal, not recorded")
         if is_crossed_book(s):
             # The confirmation run is broken: the exit condition was
             # not verified holding on this tick.

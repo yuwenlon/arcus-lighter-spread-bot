@@ -1,88 +1,91 @@
 {
-    "arcus": {
-        "account_index": 0,
-        "address": "0x2a323c1233c5d008c70eabcc9316c8539d1aca17",
-        "key_env": "ARCUS_SPREAD_KEY",
-        "key_path": "/root/spread-bot/arcus.key",
-        "proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env"
-    },
-    "assets": [
-        "NVDA",
-        "SNDK",
-        "AMD",
-        "SPY",
-        "AAPL",
-        "CRCL",
-        "QQQ"
+  "arcus": {
+    "account_index": 0,
+    "address": "0x2a323c1233c5d008c70eabcc9316c8539d1aca17",
+    "key_env": "ARCUS_SPREAD_KEY",
+    "key_path": "/root/spread-bot/arcus.key",
+    "proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env"
+  },
+  "assets": [
+    "NVDA",
+    "SNDK",
+    "AMD",
+    "SPY",
+    "AAPL",
+    "CRCL",
+    "QQQ"
+  ],
+  "capital_usdt": 90.0,
+  "dry_run": false,
+  "execution": {
+    "maker_reprice_sec": 10,
+    "maker_window_sec": 300,
+    "max_maker_reprices": 30,
+    "notional_usd": 500.0,
+    "taker_slippage_bps": 2.0,
+    "maker_aggress_bps": 0.75
+  },
+  "fees_bps": {
+    "arcus_maker": 0.0,
+    "arcus_taker": 2.25,
+    "lighter_maker": 0.0,
+    "lighter_taker": 0.0
+  },
+  "journal_db": "trades.db",
+  "ladder": {
+    "exit_drop_bps": 2.0,
+    "levels_bps": [
+      3.0,
+      5.0,
+      7.0
     ],
-    "capital_usdt": 90.0,
-    "dry_run": false,
-    "execution": {
-        "maker_reprice_sec": 10,
-        "maker_window_sec": 300,
-        "max_maker_reprices": 30,
-        "notional_usd": 500.0,
-        "taker_slippage_bps": 2.0,
-        "maker_aggress_bps": 0.75
-    },
-    "fees_bps": {
-        "arcus_maker": 0.0,
-        "arcus_taker": 2.25,
-        "lighter_maker": 0.0,
-        "lighter_taker": 0.0
-    },
-    "journal_db": "trades.db",
-    "ladder": {
-        "exit_drop_bps": 2.0,
-        "levels_bps": [
-            3.0,
-            5.0,
-            7.0
-        ],
-        "max_open_assets": 2,
-        "max_tranches_per_asset": 3,
-        "per_tranche_notional_usd": 100.0
-    },
-    "leverage": 5,
-    "lighter": {
-        "account_index": 55742,
-        "api_key_index": 6,
-        "key_env": "LIGHTER_RH_SPREAD_KEY",
-        "key_path": "/root/spread-bot/lighter.key"
-    },
-    "live_rehearsed": true,
-    "live_rehearsed_note": "user 2026-12-12 02:01 decided: skip testnet, mainnet smoke test instead (one NVDA pair, passed 02:31); live run 2026-12-12 02:44 at $20/leg then user corrected to $100/leg 2x leverage 02:53, no top-up. 2026-12-12 23:05 user approved ladder 3 tranches x $100/leg = $300/leg; 23:12 user changed to wait for the open CRCL pair to close, then switch both venues to 5x cross (no top-up) and restart on the ladder config.",
-    "margin_mode": "cross",
     "max_open_assets": 2,
     "max_tranches_per_asset": 3,
-    "per_leg_notional_usd": 100.0,
-    "risk": {
-        "consecutive_losses_pause": 3,
-        "cooldown_after_close_sec": 120,
-        "market_open_guard_min": 5,
-        "max_loss_per_pair_usd": 2.0,
-        "max_loss_usd": 10.0,
-        "max_open_assets": 2,
-        "max_pairs_per_symbol": 3,
-        "min_order_notional_usd": 5.0,
-        "pause_after_loss_sec": 3600
-    },
-    "sampling": {
-        "arcus_proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env",
-        "interval_sec": 3.0,
-        "lighter_ws": true,
-        "no_proxy": false,
-        "notional_usd": 500.0
-    },
-    "strategy": {
-        "adverse_selection_bps": 1.0,
-        "max_hold_hours": 24.0,
-        "min_window_minutes": 30.0,
-        "one_min_min_samples": 5,
-        "one_min_seconds": 60,
-        "target_profit_bps": 2.0,
-        "window_hours": 4.0,
-        "entry_dev_cap_bps": 7.0,
-        "exit_spread_narrow_bps": 0.0
-    }
+    "per_tranche_notional_usd": 100.0
+  },
+  "leverage": 5,
+  "lighter": {
+    "account_index": 55742,
+    "api_key_index": 6,
+    "key_env": "LIGHTER_RH_SPREAD_KEY",
+    "key_path": "/root/spread-bot/lighter.key"
+  },
+  "live_rehearsed": true,
+  "live_rehearsed_note": "user 2026-12-12 02:01 decided: skip testnet, mainnet smoke test instead (one NVDA pair, passed 02:31); live run 2026-12-12 02:44 at $20/leg then user corrected to $100/leg 2x leverage 02:53, no top-up. 2026-12-12 23:05 user approved ladder 3 tranches x $100/leg = $300/leg; 23:12 user changed to wait for the open CRCL pair to close, then switch both venues to 5x cross (no top-up) and restart on the ladder config.",
+  "margin_mode": "cross",
+  "max_open_assets": 2,
+  "max_tranches_per_asset": 3,
+  "per_leg_notional_usd": 100.0,
+  "risk": {
+    "consecutive_losses_pause": 3,
+    "cooldown_after_close_sec": 120,
+    "market_open_guard_min": 5,
+    "max_loss_per_pair_usd": 2.0,
+    "max_loss_usd": 10.0,
+    "max_open_assets": 2,
+    "max_pairs_per_symbol": 3,
+    "min_order_notional_usd": 5.0,
+    "pause_after_loss_sec": 3600
+  },
+  "sampling": {
+    "arcus_proxy_env": "~/workspace/tools/binance-wallet/profiles/acct02/proxy.env",
+    "interval_sec": 3.0,
+    "lighter_ws": true,
+    "no_proxy": false,
+    "notional_usd": 500.0,
+    "arcus_book_cache_ttl_sec": 5.0,
+    "arcus_book_min_interval_sec": 0.5,
+    "arcus_book_stale_max_sec": 20.0
+  },
+  "strategy": {
+    "adverse_selection_bps": 1.0,
+    "max_hold_hours": 24.0,
+    "min_window_minutes": 30.0,
+    "one_min_min_samples": 5,
+    "one_min_seconds": 60,
+    "target_profit_bps": 2.0,
+    "window_hours": 4.0,
+    "entry_dev_cap_bps": 7.0,
+    "exit_spread_narrow_bps": 0.0
+  }
 }

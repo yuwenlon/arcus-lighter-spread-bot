@@ -239,6 +239,10 @@ class Smoke:
         self.executor = bot_mod.build_live_executor(
             self.config, self.arcus_map, self.lighter_map)
         self.executor.start()
+        time.sleep(2)
+        ws = getattr(self.executor, "arcus_ws", None)
+        report(f"Arcus WS fill feed: "
+               f"{ws.status() if ws is not None else 'disabled/unavailable'}")
         risk = RiskManager(RiskConfig(**self.config.get("risk", {})))
         self.per_leg = float(self.config.get("per_leg_notional_usd",
                                              PER_LEG_NOTIONAL))
@@ -248,6 +252,9 @@ class Smoke:
             "maker_window_sec": float(self.config.get("execution", {}).get("maker_window_sec", 300)),
             "maker_reprice_sec": float(self.config.get("execution", {}).get("maker_reprice_sec", 60)),
             "max_maker_reprices": int(self.config.get("execution", {}).get("max_maker_reprices", 3)),
+            "maker_aggress_bps": float(self.config.get("execution", {}).get("maker_aggress_bps", 0.75)),
+            "arcus_tick_sizes": {a: row.get("tick_size")
+                                 for a, row in self.arcus_map.items()},
             "taker_slippage_bps": float(self.config.get("execution", {}).get("taker_slippage_bps", 2.0)),
             "fees": self.config.get("fees_bps", {}),
         }, risk=risk, on_event=lambda m: report(f"[pair] {m}"))
@@ -318,7 +325,11 @@ class Smoke:
     def _tick_until(self, done, bad_states, pair, timeout: float, label: str) -> str:
         """Tick the pair until done() or a bad state. Returns the pair's
         terminal status; raises only on timeout. Callers decide whether a
-        bad status is retryable (WOULD_CROSS) or fatal."""
+        bad status is retryable (WOULD_CROSS) or fatal.
+
+        WS fast path first each round, and the inter-tick wait wakes on
+        an Arcus WS push (same wiring as bot.py) so the smoke measures
+        the real fill->hedge latency, not the 3s tick cadence."""
         deadline = time.time() + timeout
         while time.time() < deadline:
             view, sample = self.fresh_view()
@@ -329,12 +340,38 @@ class Smoke:
                     if p.direction == "SHORT":
                         return _s.sell_e >= TAKER_THRESHOLD_BPS
                     return _s.buy_e >= TAKER_THRESHOLD_BPS
-                self.pairs.on_tick(view, time.time(), _taker_ok)
+                advanced = self.pairs.advance_ws_fills(view, time.time())
+                if advanced:
+                    report(f"[ws] smoke fast-advanced {advanced} pair(s); "
+                           f"pair status={pair.status} events={pair.events}")
+                if not done() and pair.status not in bad_states:
+                    self.pairs.on_tick(view, time.time(), _taker_ok)
             if done():
                 return pair.status
             if pair.status in bad_states:
                 return pair.status
-            time.sleep(3)
+            wake = getattr(self.executor, "ws_wake_event", None)
+            if wake is not None and wake.wait(timeout=3):
+                wake.clear()
+                # Hedge NOW on a fresh single-asset view (Lighter book
+                # is a local WS snapshot; Arcus book is cache-served),
+                # mirroring bot._fast_view -- do not wait for the next
+                # fresh_view sampling round.
+                try:
+                    l_book = self.fetcher.lighter_book(
+                        self.lighter_map[ASSET]["market_id"], ASSET)
+                    a_book = self.fetcher.arcus_book(self.arcus_symbol)
+                    fast = BookMarketView({ASSET: (l_book, a_book)})
+                    advanced = self.pairs.advance_ws_fills(
+                        fast, time.time())
+                    if advanced:
+                        report(f"[ws] smoke fast-advanced {advanced} "
+                               f"pair(s) on push; status={pair.status} "
+                               f"events={pair.events}")
+                except Exception as exc:  # noqa: BLE001
+                    report(f"[ws] smoke fast advance failed: {exc}")
+            elif wake is None:
+                time.sleep(3)
         raise RuntimeError(f"{label}: timeout {timeout}s, pair status={pair.status}: {pair.events}")
 
     def _verify_legs(self, pair, label: str) -> None:

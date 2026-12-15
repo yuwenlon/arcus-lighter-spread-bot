@@ -97,6 +97,8 @@ def warmup(engines: dict[str, SignalEngine], db_path: Path,
         for s in samples:
             if is_crossed_book(s):
                 continue  # glitch tick: never seed the means with it
+            if s.a_age is not None and s.a_age > 6.0:
+                continue  # stale Arcus book sample: same treatment
             engine.window.add(s.ts, s.mid)
             engine.one_min.add(s.ts, s.mid)
             fed += 1
@@ -178,6 +180,22 @@ def run_preflight(config: dict, fetcher: Fetcher, assets: list[str]) -> list[str
     return blockers
 
 
+def make_fetcher(config: dict, proxy_url) -> Fetcher:
+    """Fetcher with the Arcus rate-limit coordination settings from
+    config.sampling (defaults in books.py)."""
+    sampling = config.get("sampling", {})
+    return Fetcher(
+        proxy_url,
+        arcus_api=sampling.get("arcus_api_url") or None,
+        lighter_api=sampling.get("lighter_api_url") or None,
+        arcus_cache_ttl_sec=float(
+            sampling.get("arcus_book_cache_ttl_sec", 5.0)),
+        arcus_min_interval_sec=float(
+            sampling.get("arcus_book_min_interval_sec", 0.5)),
+        arcus_stale_max_sec=float(
+            sampling.get("arcus_book_stale_max_sec", 20.0)))
+
+
 def build_live_executor(config: dict, arcus_map: dict, lighter_map: dict):
     """Construct the venue executor for live mode (never used by dry-run).
     Builds both venue clients from config; raises LiveNotReady naming the
@@ -229,11 +247,7 @@ class Bot:
         if not args.no_proxy and not config.get("sampling", {}).get("no_proxy"):
             proxy_url = load_proxy_url(
                 config.get("sampling", {}).get("arcus_proxy_env"))
-        sampling = config.get("sampling", {})
-        self.fetcher = Fetcher(
-            proxy_url,
-            arcus_api=sampling.get("arcus_api_url") or None,
-            lighter_api=sampling.get("lighter_api_url") or None)
+        self.fetcher = make_fetcher(config, proxy_url)
         self.arcus_map = resolve_arcus_symbols(self.fetcher, assets)
         self.lighter_map = resolve_lighter_ids(self.fetcher, assets)
         # Lighter book reads over WebSocket when configured (Standard tier:
@@ -280,11 +294,20 @@ class Bot:
             "maker_reprice_sec": float(config.get("execution", {}).get("maker_reprice_sec", 10)),
             "max_maker_reprices": int(config.get("execution", {}).get("max_maker_reprices", 30)),
             "maker_aggress_bps": float(config.get("execution", {}).get("maker_aggress_bps", 0.75)),
+            # Venue tick per asset (market metadata) for tick-aware
+            # maker pricing clamp; see PairManager._maker_price.
+            "arcus_tick_sizes": {a: row.get("tick_size")
+                                 for a, row in self.arcus_map.items()},
             "taker_slippage_bps": float(config.get("execution", {}).get("taker_slippage_bps", 2.0)),
             "fees": config.get("fees_bps", {}),
         }, risk=self.risk, on_event=self._on_event, id_seed=id_seed)
         self.notional = float(config.get("sampling", {}).get("notional_usd", 500.0))
         self._last_pair_status: dict[str, str] = {}
+        # Last cycle's view/rows: the WS fast path prices the hedge
+        # from a fresh single-asset book merged over this, and the
+        # post-cycle journal/engine sync reuses these rows.
+        self._last_view = None
+        self._last_rows: dict = {}
         self._events: list[str] = []
         # Margin reserved by tranches opened earlier in the current cycle
         # (the venue balance has not dropped yet -- the maker has not
@@ -299,11 +322,16 @@ class Bot:
         self._events.append(msg)
         print(f"[event] {msg}", file=sys.stderr)
 
+    @staticmethod
+    def _stale_sample(sample) -> bool:
+        return bool(getattr(sample, "arcus_stale", False)
+                    or (sample.a_age is not None and sample.a_age > 6.0))
+
     def taker_ok(self, asset: str, direction: str, sample) -> bool:
         """Does the CURRENT sample still clear the taker threshold? Used
         only for the maker-window-expiry fallback decision."""
-        if is_crossed_book(sample):
-            return False  # glitch tick: never justify a taker fallback
+        if is_crossed_book(sample) or self._stale_sample(sample):
+            return False  # glitch/stale tick: never justify a taker fallback
         engine = self.engines[asset]
         mean = engine.window.mean
         mean1m = engine.one_min.mean
@@ -323,8 +351,8 @@ class Bot:
         not chased. Mirrors the entry gate in SignalEngine.evaluate
         for the pair's own tranche level. Means unavailable -> False
         (fail-closed, same as taker_ok)."""
-        if is_crossed_book(sample):
-            return False  # glitch tick: abort the chase, never keep it
+        if is_crossed_book(sample) or self._stale_sample(sample):
+            return False  # glitch/stale tick: abort the chase, never keep it
         engine = self.engines[asset]
         mean = engine.window.mean
         mean1m = engine.one_min.mean
@@ -337,14 +365,80 @@ class Bot:
             return dev >= eff and (sample.sell_e - mean) >= eff
         return -dev >= eff and (mean - sample.buy_e) >= eff
 
+    # -- Arcus WS fast path ---------------------------------------------
+    def _ws_fill_pending(self) -> bool:
+        """Queued WS events AND a resting maker that could be theirs.
+        Snapshot replays with nothing resting never interrupt a cycle."""
+        has_pending = getattr(self.executor, "ws_has_pending", None)
+        if has_pending is None or not has_pending():
+            return False
+        return any(p.status in ("OPENING_MAKER", "CLOSING_MAKER")
+                   for p in self.pairs.pairs.values())
+
+    def _fast_view(self):
+        """Book view for the WS fast path: fresh Lighter book (local WS
+        snapshot, no request) + Arcus book (shared cache) for every
+        asset with a resting maker, merged over the last cycle view.
+        Any fetch failure falls back to the last cycle's book for that
+        asset -- the hedge taker bound is VWAP+2bps either way."""
+        books = dict(self._last_view.books) if self._last_view else {}
+        resting = {p.asset for p in self.pairs.pairs.values()
+                   if p.status in ("OPENING_MAKER", "CLOSING_MAKER")}
+        for asset in resting:
+            try:
+                l_book = self.fetcher.lighter_book(
+                    self.lighter_map[asset]["market_id"], asset)
+            except Exception:  # noqa: BLE001 -- fall back to last book
+                continue
+            a_book = books.get(asset, (None, None))[1]
+            try:
+                a_book = self.fetcher.arcus_book(
+                    self.arcus_map[asset]["symbol"])
+            except Exception:  # noqa: BLE001
+                pass
+            if a_book is not None:
+                books[asset] = (l_book, a_book)
+        return BookMarketView(books)
+
+    def _advance_ws(self, now: float) -> int:
+        """Drain Arcus WS events; hedge/close terminal makers at once.
+        Runs the normal post-cycle sync (journal, engine tranche
+        state, reconcile) when a pair advanced, so the next cycle's
+        signals see the new state. Returns pairs advanced."""
+        if self.dry_run:
+            return 0
+        has_pending = getattr(self.executor, "ws_has_pending", None)
+        if has_pending is None or not has_pending():
+            return 0
+        view = self._fast_view()
+        advanced = self.pairs.advance_ws_fills(view, now)
+        if advanced:
+            print(f"[ws] advanced {advanced} pair(s) on Arcus WS push",
+                  file=sys.stderr)
+            self._post_cycle(view, now, self._last_rows)
+        return advanced
+
     def run_cycle(self) -> dict:
         """One cycle. Returns a JSON-able summary of what happened."""
         now = time.time()
         self._reserved_margin_usd = 0.0
+        # WS fast path first: a maker fill pushed during the sleep /
+        # previous cycle hedges before we spend ~3.5s sampling books.
+        self._advance_ws(now)
         rows = sample_once(self.fetcher, self.arcus_map, self.lighter_map,
-                           self.assets, self.notional)
+                           self.assets, self.notional,
+                           should_abort=self._ws_fill_pending)
+        if len(rows) < len(self.assets) and self._ws_fill_pending():
+            # Sampling interrupted by a maker-fill push: hedge now,
+            # resample next cycle. No signals are acted on from a
+            # partial round.
+            self._advance_ws(time.time())
+            return {"ts": now, "time_cst": cst_str(now), "assets": {},
+                    "ws_interrupt": True}
         view = BookMarketView({a: (r["lighter_book"], r["arcus_book"])
                                for a, r in rows.items()})
+        self._last_view = view
+        self._last_rows = rows
         cycle: dict = {"ts": now, "time_cst": cst_str(now), "assets": {}}
         for asset, row in rows.items():
             sample = row["sample"]
@@ -355,6 +449,10 @@ class Bot:
                      "buy_e_bps": round(sample.buy_e, 2),
                      "signal": signal.direction,
                      "route": signal.route,
+                     "arcus_age_sec": (round(sample.a_age, 2)
+                                       if sample.a_age is not None
+                                       else None),
+                     "arcus_stale": bool(sample.arcus_stale),
                      "reason": signal.reason}
             cycle["assets"][asset] = entry
             self._act(asset, signal, sample, view, now)
@@ -447,9 +545,17 @@ class Bot:
                         and pair.tranche == signal.tranche:
                     self.pairs.request_close(pair, view, now, signal.reason)
                 elif pair.asset == asset and pair.status == "OPENING_MAKER":
-                    self.executor.cancel(pair.maker_order_id)
-                    pair.status = "ABORTED"
-                    pair.log("exit signal while maker still resting; aborted")
+                    # Only abort on a CONFIRMED cancel: an unconfirmed
+                    # cancel (young order not yet indexed, ORDER_NOT_FOUND)
+                    # may still rest and fill -- aborting here is how a
+                    # naked leg is born (2026-12-15). Unconfirmed: leave
+                    # the pair OPENING_MAKER; poll_maker_fills resolves
+                    # it (fill -> hedge -> EXIT closes it; UNKNOWN ->
+                    # HALT), and this EXIT path retries the cancel.
+                    if self.executor.cancel(pair.maker_order_id):
+                        pair.status = "ABORTED"
+                        pair.log("exit signal while maker still resting; "
+                                 "cancel confirmed, aborted")
         # Per-pair stop-loss on unrealised P&L. Glitch guards
         # (2026-12-14): a crossed-book sample never evaluates the stop,
         # and the breach must persist for 2 consecutive cycles -- a
@@ -457,7 +563,7 @@ class Bot:
         # pair out. A genuine breach persists, so the stop fires one
         # cycle (~3-4s) later; crossed samples neither advance nor
         # reset the count (they carry no price information).
-        if not is_crossed_book(sample):
+        if not is_crossed_book(sample) and not self._stale_sample(sample):
             for pair in self.pairs.open_pairs():
                 if pair.asset != asset or pair.status != "OPEN":
                     continue
@@ -593,11 +699,10 @@ def main(argv=None) -> int:
             blockers.append("--i-understand-live was not passed")
         if not blockers:
             sampling = config.get("sampling", {})
-            fetcher = Fetcher(
+            fetcher = make_fetcher(
+                config,
                 None if args.no_proxy else load_proxy_url(
-                    sampling.get("arcus_proxy_env")),
-                arcus_api=sampling.get("arcus_api_url") or None,
-                lighter_api=sampling.get("lighter_api_url") or None)
+                    sampling.get("arcus_proxy_env")))
             blockers += run_preflight(config, fetcher, assets)
         if not config.get("live_rehearsed", False):
             if args.rehearsal:
@@ -675,7 +780,29 @@ def main(argv=None) -> int:
             sys.stdout.flush()
             n += 1
             if cycles is None or n < cycles:
-                time.sleep(interval)
+                # Sleep until the next cycle, but wake immediately on
+                # an Arcus WS push so a maker fill hedges in ~1s
+                # instead of after the sleep + sampling round. The
+                # cycle cadence itself is unchanged: after handling
+                # the push we keep waiting out the interval.
+                deadline = time.time() + interval
+                wake = getattr(bot.executor, "ws_wake_event", None)
+                while True:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    if wake is None:
+                        time.sleep(remaining)
+                        break
+                    if wake.wait(timeout=remaining):
+                        wake.clear()
+                        try:
+                            bot._advance_ws(time.time())
+                        except Exception as exc:  # noqa: BLE001
+                            print(f"[ws] fast advance failed: {exc}",
+                                  file=sys.stderr)
+                    else:
+                        break
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
     print(json.dumps({"summary": bot.journal.summary(),

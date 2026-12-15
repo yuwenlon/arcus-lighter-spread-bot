@@ -57,6 +57,22 @@ HERE = Path(__file__).resolve().parent
 POLL_SEC = 20
 STALE_LOG_SEC = 300
 SEND_ATTEMPTS = 3
+# Telegram flood control (2026-12-15: retrying every POLL_SEC without
+# reading retry_after kept the 429 alive for hours and no alert got
+# through; then waiting exactly retry_after ~35s and retrying every
+# ~1 min ALSO kept it alive from 05:58 past 13:17 -- each retry
+# apparently renews the flood window). So on a 429 we wait
+# max(retry_after, ladder[streak]) with a long ladder
+# 5min -> 15min -> 30min -> 60min cap, sending NOTHING in between,
+# giving the flood window a real chance to cool down. A successful
+# send resets the ladder. Other consecutive failures back off
+# exponentially. State never advances on a failed send, so queued
+# alerts are delayed, never dropped.
+MAX_BACKOFF_SEC = 3600.0
+FLOOD_BACKOFF_LADDER_SEC = (300.0, 900.0, 1800.0, 3600.0)
+_send_blocked_until = 0.0
+_send_fail_streak = 0
+_send_429_streak = 0
 
 BOTS = [
     {"key": "bot1", "label": "机器人1·主账户", "db": "trades.db",
@@ -101,29 +117,131 @@ def load_env(path: Path) -> dict:
 
 
 # ---------------------------------------------------------------- sending
+class TelegramRateLimited(Exception):
+    """HTTP 429 from Telegram; retry_after is the server-mandated wait
+    in seconds (parameters.retry_after), or None if not provided."""
+
+    def __init__(self, retry_after=None):
+        self.retry_after = retry_after
+        super().__init__(f"telegram 429 retry_after={retry_after}")
+
+
+def parse_retry_after(payload) -> float | None:
+    """parameters.retry_after from a Telegram error payload, else None."""
+    try:
+        value = (payload or {}).get("parameters", {}).get("retry_after")
+        return float(value) if value is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _raise_for_tg_error(out) -> None:
+    if isinstance(out, dict) and not out.get("ok", True):
+        if out.get("error_code") == 429:
+            raise TelegramRateLimited(parse_retry_after(out))
+        raise RuntimeError(f"telegram api error: {out}")
+
+
 def tg_api(token: str, method: str, params: dict, timeout: float = 10):
     url = f"https://api.telegram.org/bot{token}/{method}"
     data = urllib.parse.urlencode(params).encode()
     req = urllib.request.Request(url, data=data)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            out = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        payload = None
+        try:
+            payload = json.loads(exc.read().decode())
+        except Exception:  # noqa: BLE001 - body may not be JSON
+            payload = None
+        if exc.code == 429:
+            raise TelegramRateLimited(parse_retry_after(payload)) from exc
+        raise
+    _raise_for_tg_error(out)
+    return out
 
 
-def send_message(token: str, chat_id: str, text: str) -> bool:
-    """Bounded retries with backoff; True on success."""
+def _reset_send_state() -> None:
+    global _send_blocked_until, _send_fail_streak, _send_429_streak
+    _send_blocked_until = 0.0
+    _send_fail_streak = 0
+    _send_429_streak = 0
+
+
+def send_blocked_remaining(now: float | None = None) -> float:
+    return max(0.0, _send_blocked_until - (time.time() if now is None
+                                           else now))
+
+
+def _note_send_failure(retry_after: float | None, now: float,
+                       rate_limited: bool = False) -> float:
+    """Record a failed send; returns the wait before the next attempt.
+
+    429 (rate_limited): wait max(retry_after, ladder[streak]) where
+    the ladder is 5/15/30/60 min by consecutive-429 count, capped at
+    MAX_BACKOFF_SEC. Waiting exactly retry_after (~35s) and retrying
+    every minute kept the 2026-12-15 flood alive for 7+ hours, so
+    consecutive 429s must cool down far longer than retry_after.
+    Other failures: exponential POLL_SEC * 2^(streak-1), capped."""
+    global _send_blocked_until, _send_fail_streak, _send_429_streak
+    _send_fail_streak += 1
+    if rate_limited:
+        _send_429_streak += 1
+        ladder = FLOOD_BACKOFF_LADDER_SEC[
+            min(_send_429_streak - 1, len(FLOOD_BACKOFF_LADDER_SEC) - 1)]
+        wait = min(max(float(retry_after or 0), ladder),
+                   MAX_BACKOFF_SEC)
+    elif retry_after is not None and retry_after > 0:
+        wait = min(float(retry_after), MAX_BACKOFF_SEC)
+    else:
+        wait = min(POLL_SEC * (2 ** (_send_fail_streak - 1)),
+                   MAX_BACKOFF_SEC)
+    _send_blocked_until = now + wait
+    return wait
+
+
+def send_message(token: str, chat_id: str, text: str, *,
+                 api=None, sleep=None, clock=None) -> bool:
+    """True on success. During a flood/backoff window NOTHING is sent
+    (returning False at once): hammering the API is what kept the
+    2026-12-15 429 alive. The caller keeps state unadvanced, so the
+    message is retried after the wait, never dropped."""
+    global _send_blocked_until, _send_fail_streak
+    api = api or tg_api
+    sleep = sleep or time.sleep
+    clock = clock or time.time
+    remaining = send_blocked_remaining(clock())
+    if remaining > 0:
+        log(f"send suppressed: telegram backoff {remaining:.0f}s left")
+        return False
     delay = 2
     for attempt in range(1, SEND_ATTEMPTS + 1):
         try:
-            out = tg_api(token, "sendMessage",
-                         {"chat_id": chat_id, "text": text})
+            out = api(token, "sendMessage",
+                      {"chat_id": chat_id, "text": text})
+            _raise_for_tg_error(out)
             if out.get("ok"):
+                _reset_send_state()
                 return True
             log(f"sendMessage not ok: {out}")
+            break
+        except TelegramRateLimited as exc:
+            wait = _note_send_failure(exc.retry_after, clock(),
+                                      rate_limited=True)
+            log(f"sendMessage 429 (streak {_send_429_streak}): "
+                f"retry_after {exc.retry_after}s, backing off "
+                f"{wait:.0f}s ({wait / 60:.0f}min ladder), "
+                f"alert queued, state not advanced")
+            return False
         except Exception as exc:  # network / HTTP / JSON
             log(f"sendMessage attempt {attempt} failed: {exc}")
         if attempt < SEND_ATTEMPTS:
-            time.sleep(delay)
+            sleep(delay)
             delay *= 2.5
+    wait = _note_send_failure(None, clock())
+    log(f"sendMessage failed; exponential backoff {wait:.0f}s "
+        f"(streak {_send_fail_streak}), alert queued")
     return False
 
 
@@ -440,7 +558,10 @@ def main(argv=None) -> int:
             log("delivery failed; state not advanced, will retry")
         if args.once:
             return 0
-        time.sleep(POLL_SEC)
+        # Sleep out any Telegram flood/backoff window in full: polling
+        # (and re-sending) every POLL_SEC during a 429 is what kept
+        # the 2026-12-15 flood limit alive.
+        time.sleep(max(POLL_SEC, send_blocked_remaining()))
 
 
 if __name__ == "__main__":
